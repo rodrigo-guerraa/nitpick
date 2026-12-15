@@ -1,0 +1,174 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A new push to the same branch or pull request stops the run it replaces.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  native:
+    name: Test & native CLI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --release --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --release
+
+      - name: Tests, debug build (integer overflow checks on)
+        run: cargo test
+
+      - name: Build release binary (path-remapped)
+        run: RUSTFLAGS="--remap-path-prefix=$HOME=/home --remap-path-prefix=$GITHUB_WORKSPACE=/src" cargo build --release
+
+      - name: CLI smoke test
+        run: |
+          set +e
+          out=$(./target/release/nitpick --json tests/models/robot.glb); code=$?
+          ./target/release/nitpick tests/models; folder_code=$?
+          set -e
+          echo "$out"
+          test "$code" -eq 1          # 1 = the model has errors
+          test "$folder_code" -eq 1   # folder input finds the same model
+          for c in ACCESSOR_INDEX_OOB MESH_PRIMITIVE_NO_POSITION UNUSED_OBJECT; do
+            echo "$out" | grep -q "\"$c\""
+          done
+
+      - name: Binary size budget (1 MiB)
+        run: |
+          BIN=target/release/nitpick; [ -f "$BIN.exe" ] && BIN="$BIN.exe"
+          BYTES=$(wc -c < "$BIN")
+          echo "Native binary: ${BYTES} bytes"
+          test "$BYTES" -le 1048576
+
+  wasm:
+    name: WASM build & native == WASM parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Clippy for wasm32
+        run: cargo clippy --release --lib --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Build native CLI & WASM (path-remapped)
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$HOME=/home --remap-path-prefix=$GITHUB_WORKSPACE=/src"
+          cargo build --release
+          cargo rustc --release --lib --target wasm32-unknown-unknown --crate-type cdylib
+
+      - name: WASM size budget
+        run: |
+          WASM=target/wasm32-unknown-unknown/release/nitpick.wasm
+          BYTES=$(wc -c < "$WASM"); GZ=$(gzip -c "$WASM" | wc -c)
+          echo "WASM: ${BYTES} bytes (${GZ} gzipped)"
+          test "$BYTES" -le 524288
+          test "$GZ" -le 196608
+
+      - name: Native == WASM on the repo's models
+        run: node wasm/parity.mjs target/release/nitpick target/wasm32-unknown-unknown/release/nitpick.wasm tests/models
+
+      - name: Fetch the glTF-Sample-Assets GLB files (pinned commit)
+        run: |
+          git init -q "$RUNNER_TEMP/samples" && cd "$RUNNER_TEMP/samples"
+          git remote add origin https://github.com/KhronosGroup/glTF-Sample-Assets.git
+          git sparse-checkout set --no-cone '/Models/*/glTF-Binary/*.glb'
+          git fetch -q --depth 1 --filter=blob:none origin 6927e3f720516e33929f0361d564a2c075f4b3d2
+          git checkout -q FETCH_HEAD
+          find Models -name '*.glb' | wc -l
+
+      - name: Native == WASM on the sample models
+        run: node wasm/parity.mjs target/release/nitpick target/wasm32-unknown-unknown/release/nitpick.wasm "$RUNNER_TEMP/samples/Models"
+
+  khronos:
+    name: Khronos test suites (same issue codes and pointers)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Fetch the Khronos glTF-Validator test suites (pinned commit)
+        run: |
+          git init -q "$RUNNER_TEMP/khronos" && cd "$RUNNER_TEMP/khronos"
+          git remote add origin https://github.com/KhronosGroup/glTF-Validator.git
+          git fetch -q --depth 1 origin 40a561dad1bfaee4f1adbcb3d0fb0718fdf6b200
+          git checkout -q FETCH_HEAD
+
+      - name: test/base, every issue list identical
+        run: python3 -I scripts/parity.py target/release/nitpick "$RUNNER_TEMP/khronos/test/base" base.json --require-exact
+
+      - name: test/ext, every issue list identical
+        run: python3 -I scripts/parity.py target/release/nitpick "$RUNNER_TEMP/khronos/test/ext" ext.json --require-exact
+
+  bits32:
+    name: Tests on a 32-bit target
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-pc-windows-msvc
+      - name: Tests, debug build, usize = 32 bits
+        run: cargo test --target i686-pc-windows-msvc
+
+  miri:
+    name: Miri (JSON arena, allocator)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - name: Unit tests of the unsafe code under Miri
+        # Leaks are ignored on purpose: the JSON tests leak their inputs to keep the
+        # assertions short, and the allocator never returns its slabs.
+        env:
+          MIRIFLAGS: -Zmiri-ignore-leaks
+        run: cargo miri test --lib -- 'json::' 'fastalloc::'
+
+  hygiene:
+    name: No hardcoded home paths
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check
+        run: |
+          if grep -rnIE "/[U]sers/|[C]:\\\\[U]sers|/[h]ome/[a-z]" --exclude-dir=target --exclude-dir=.git .; then
+            echo "Found a hardcoded home path"
+            exit 1
+          fi
