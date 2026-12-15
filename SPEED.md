@@ -24,7 +24,9 @@ Each tool gets the folder and validates every model in it. Process start-up is i
 | Kenney | 95 ms | 2,383 ms | 28 ms | 746 ms |
 | nitpick is faster by | 20× / 25× | | 10× / 27× | |
 
-Both tools use all cores by default, so the last two columns are what a user sees.
+Both tools use all cores by default, so the last two columns are what a user sees. One
+difference in the work done: Khronos writes a `.report.json` file next to every model, while
+nitpick's reports went to a discarded stdout.
 
 ### nitpick against its own first version
 
@@ -39,6 +41,10 @@ first version.
 | Kenney, reading the files included | 212 ms | 105 ms (2.0×) | 16.1 ms (13×) |
 
 The first version checked less: it had no per-vertex data checks and no extension validation.
+The tables above were measured before the December 2026 review ([REVIEW.md](REVIEW.md)). After
+its fixes (issue ordering, the resource list, Khronos's message text, 64-bit sizes) the same
+harness reads 218–237 ms on the samples, which is inside the run-to-run noise, and 20.3 ms on
+Kenney, about 10% slower. The command-line timings were not repeated.
 The single-thread "reading the files included" times are first runs in a fresh process, as the
 first version's were. Repeat runs are faster (321 ms and 87 ms). The 12-thread times are the best
 of 5.
@@ -52,13 +58,13 @@ In the order found, each by profiling first:
    the compiler vectorises them. Index statistics are cached, because many primitives share one
    index buffer.
 2. **`opt-level = 3` instead of `"s"`.** This made nitpick twice as fast and the binary 40% bigger
-   (678 KB now, with all the checks).
+   (about 760 KB now, with all the checks).
 3. **An arena for the JSON tree.** Arrays and objects are bump-allocated in 256 KB chunks, so the
    tree is built with a few hundred allocations instead of one per array or object (220,000 in the
 big file), and freed at once.
 4. **A small-object allocator** (`src/fastalloc.rs`, binaries only). The Windows heap costs about
    80 ns per allocate and free. This allocator keeps per-thread free lists and costs a few
-   nanoseconds. It also keeps released 64–256 KB blocks, so arena chunks are not handed back to
+   nanoseconds. It also keeps released blocks of 2–256 KB, so arena chunks are not handed back to
    the OS and faulted in again. Validating the big file a second time in the same process now
 causes 800 page faults instead of 8,700.
 5. **Lazy JSON pointers.** Every reference used to build its pointer string (`/meshes/3/...`)
@@ -133,5 +139,5 @@ target/release/examples/jsonbench <file.glb> 10     # JSON parse speed
 nitpick --threads 1 --json <folder>                   # vs: gltf_validator -h 1 -c unlimited.yaml <folder>
 ```
 
-`unlimited.yaml` holds `max-issues: 0`, so Khronos reports every issue as nitpick does with a large
-`--max-issues`.
+`unlimited.yaml` holds `max-issues: 0`, so Khronos reports every issue, as nitpick does with
+`--max-issues 0`.

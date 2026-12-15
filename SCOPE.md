@@ -1,15 +1,15 @@
 # nitpick v1 scope
 
-`nitpick` (working name: glTF + lint) is a zero-dependency, pure-Rust glTF 2.0 validator.
+`nitpick` is a zero-dependency, pure-Rust glTF 2.0 validator.
 It is the Rust counterpart of the Khronos glTF-Validator (Dart), built in the style of the
-wrong.systems stack: headless, no external crates, small binary, CLI + MCP, WASM-ready core.
+wrong.systems stack: headless, small binary, CLI + MCP, WASM-ready core.
 
 ## Why
 
-The wrong.systems engines (Sculta, Hullyeah, BoneDry, Rootcause, Jolteon) all exchange `.glb`.
-Today that output is checked with Python (`pygltflib` + `trimesh` in BoneDry's CI) and,
-optionally, the Khronos validator (Dart). nitpick lets an agent check its own `.glb` in-loop with
-one small binary, an MCP tool, or in the browser.
+The wrong.systems 3D engines (Sculta, Hullyeah, BoneDry, Rootcause, Jolteon) are headless Rust
+tools, and Sculta and BoneDry export `.glb`. Checking a `.glb` today means Python (`pygltflib`,
+`trimesh`) or the Khronos validator (Dart). nitpick lets an agent check its own `.glb` in-loop
+with one small binary, an MCP tool, or in the browser.
 
 ## In v1
 

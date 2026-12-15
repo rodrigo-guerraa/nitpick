@@ -1,4 +1,4 @@
-//! `data:` URIs (with a small base64 decoder), percent-decoding and image header sniffing.
+//! `data:` URIs (with a small base64 decoder) and percent-decoding.
 
 pub enum Uri<'u> {
     /// `data:<mime>;base64,<payload>`
@@ -120,56 +120,104 @@ pub fn base64(s: &str) -> Result<Vec<u8>, ()> {
     Ok(out)
 }
 
-pub struct ImageHeader {
-    pub mime: &'static str,
-    pub width: u32,
-    pub height: u32,
+/// Khronos's INVALID_URI message. It quotes the Dart runtime's `FormatException`, so the
+/// common failures of Dart's URI parser are reproduced here: an empty or malformed scheme, a
+/// `data:` URI whose parameters are malformed, and a bad character in a base64 payload. Other
+/// cases get the message without parser output.
+pub fn invalid_message(uri: &str) -> String {
+    match dart_error(uri) {
+        Some((what, at)) => format!("Invalid URI '{uri}'. Parser output:\n{}", format_exception(what, uri, at)),
+        None => format!("Invalid URI '{uri}'."),
+    }
 }
 
-/// Reads the format and size from the first bytes of a PNG or JPEG.
-pub fn sniff_image(b: &[u8]) -> Option<ImageHeader> {
-    if b.starts_with(b"\x89PNG\r\n\x1a\n") {
-        // IHDR is always the first chunk: width and height are big-endian at 16..24.
-        let w = u32::from_be_bytes(b.get(16..20)?.try_into().ok()?);
-        let h = u32::from_be_bytes(b.get(20..24)?.try_into().ok()?);
-        return Some(ImageHeader {
-            mime: "image/png",
-            width: w,
-            height: h,
-        });
-    }
-    if b.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        // Walk JPEG segments to the first start-of-frame marker.
-        let mut i = 2;
-        while i + 9 < b.len() {
-            if b[i] != 0xFF {
-                return None;
+/// What Dart's `Uri.parse` complains about, and at which byte.
+fn dart_error(uri: &str) -> Option<(&'static str, usize)> {
+    let b = uri.as_bytes();
+    if let Some(rest) = uri.strip_prefix("data:") {
+        // `UriData._parse`: a media type, then `;name=value` parameters, then `,` and the data.
+        let r = rest.as_bytes();
+        let (mut i, mut slash) = (0, None);
+        while i < r.len() && r[i] != b',' && r[i] != b';' {
+            if r[i] == b'/' {
+                if slash.is_some() {
+                    return Some(("Invalid MIME type", 5 + i));
+                }
+                slash = Some(i);
             }
-            let marker = b[i + 1];
-            if marker == 0xFF {
-                i += 1;
-                continue;
-            }
-            let len = u16::from_be_bytes([b[i + 2], b[i + 3]]) as usize;
-            let is_sof = matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC);
-            if is_sof {
-                let h = u16::from_be_bytes([b[i + 5], b[i + 6]]) as u32;
-                let w = u16::from_be_bytes([b[i + 7], b[i + 8]]) as u32;
-                return Some(ImageHeader {
-                    mime: "image/jpeg",
-                    width: w,
-                    height: h,
-                });
-            }
-            i += 2 + len;
+            i += 1;
         }
-        return Some(ImageHeader {
-            mime: "image/jpeg",
-            width: 0,
-            height: 0,
-        });
+        if slash.is_none() && i > 0 {
+            return Some(("Invalid MIME type", 5 + i));
+        }
+        let mut base64 = false;
+        while r.get(i) != Some(&b',') {
+            let separator = i;
+            i += 1;
+            let mut equals = false;
+            while i < r.len() && r[i] != b';' && r[i] != b',' {
+                equals |= r[i] == b'=';
+                i += 1;
+            }
+            if !equals {
+                // Only a final ";base64" may come without a value.
+                if r.get(i) != Some(&b',') || &r[(separator + 1).min(r.len())..i.min(r.len())] != b"base64" {
+                    return Some(("Expecting '='", 5 + i));
+                }
+                base64 = true;
+                break;
+            }
+        }
+        if base64 {
+            let payload = &r[i + 1..];
+            let bad = payload.iter().position(|c| !(c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'=' | b'%')));
+            return bad.map(|k| ("Invalid base64 data", 5 + i + 1 + k));
+        }
+        return None;
     }
-    None
+    let end = uri.find(['/', '?', '#']).unwrap_or(uri.len());
+    let colon = uri[..end].find(':')?;
+    if colon == 0 {
+        return Some(("Invalid empty scheme", 0));
+    }
+    if !b[0].is_ascii_alphabetic() {
+        return Some(("Scheme not starting with alphabetic character", 0));
+    }
+    (1..colon)
+        .find(|&k| !(b[k].is_ascii_alphanumeric() || matches!(b[k], b'+' | b'-' | b'.')))
+        .map(|k| ("Illegal scheme character", k))
+}
+
+/// Dart's `FormatException.toString()` for a one-line source: the message, the position, the
+/// source (a 78-character window of it when long) and a caret under the offending character.
+fn format_exception(what: &str, source: &str, at: usize) -> String {
+    if at > source.len() {
+        // Dart drops an offset past the end and prints the source, shortened, without a caret.
+        return match source.char_indices().nth(78) {
+            Some(_) => format!("FormatException: {what}\n{}...", source.chars().take(75).collect::<String>()),
+            None => format!("FormatException: {what}\n{source}"),
+        };
+    }
+    let (mut start, mut end, mut prefix, mut postfix) = (0, source.len(), "", "");
+    if source.len() > 78 {
+        if at < 75 {
+            end = 75;
+            postfix = "...";
+        } else if source.len() - at < 75 {
+            start = source.len() - 75;
+            prefix = "...";
+        } else {
+            start = at - 36;
+            end = at + 36;
+            prefix = "...";
+            postfix = "...";
+        }
+    }
+    // The window is cut on bytes; a URI that reached this point is ASCII up to `at` in the
+    // cases above, but stay safe on multi-byte text.
+    let slice = source.get(start..end).unwrap_or(source);
+    let mark = at - start + prefix.len();
+    format!("FormatException: {what} (at character {})\n{prefix}{slice}{postfix}\n{}^", at + 1, " ".repeat(mark))
 }
 
 #[cfg(test)]

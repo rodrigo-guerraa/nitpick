@@ -34,7 +34,7 @@ pub fn parse<'d>(d: &'d [u8], sink: &mut Sink) -> Option<Glb<'d>> {
         sink.error(
             "GLB_INVALID_MAGIC",
             "0",
-            format!("Invalid GLB magic value ({magic:#010x})."),
+            format!("Invalid GLB magic value ({magic})."),
         );
         return None;
     }
@@ -91,25 +91,25 @@ pub fn parse<'d>(d: &'d [u8], sink: &mut Sink) -> Option<Glb<'d>> {
             sink.error(
                 "GLB_CHUNK_LENGTH_UNALIGNED",
                 at.clone(),
-                format!("Length of {chunk_len} is not aligned to 4-byte boundaries."),
+                format!("Length of {ty:#010x} chunk is not aligned to 4-byte boundaries."),
             );
         }
-        if pos + chunk_len > total {
+        // Compared in u64: on wasm32 `pos + chunk_len` can wrap around usize.
+        if pos as u64 + chunk_len as u64 > total as u64 {
             sink.error(
                 "GLB_CHUNK_TOO_BIG",
                 at.clone(),
-                format!("Chunk ({chunk_len} bytes) exceeds remaining GLB data."),
+                format!("Chunk ({ty:#010x}) length ({chunk_len}) does not fit total GLB length."),
             );
         }
         if index == 0 && ty != CHUNK_JSON {
             sink.error(
                 "GLB_UNEXPECTED_FIRST_CHUNK",
                 at.clone(),
-                "First chunk must be of JSON type.",
+                format!("First chunk must be of JSON type. Found {ty:#010x} instead."),
             );
         }
-        let end = pos + chunk_len;
-        if end > len {
+        let Some(end) = pos.checked_add(chunk_len).filter(|&e| e <= len) else {
             sink.error(
                 "GLB_UNEXPECTED_END_OF_CHUNK_DATA",
                 len.to_string(),
@@ -117,7 +117,7 @@ pub fn parse<'d>(d: &'d [u8], sink: &mut Sink) -> Option<Glb<'d>> {
             );
             truncated = true;
             break;
-        }
+        };
         let body = &d[pos..end];
         match ty {
             CHUNK_JSON => {
@@ -172,7 +172,7 @@ pub fn parse<'d>(d: &'d [u8], sink: &mut Sink) -> Option<Glb<'d>> {
             other => sink.warn(
                 "GLB_UNKNOWN_CHUNK_TYPE",
                 at,
-                format!("Unknown GLB chunk type {other:#010x}."),
+                format!("Unknown GLB chunk type: {other:#010x}."),
             ),
         }
         pos = end;

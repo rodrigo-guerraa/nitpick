@@ -64,6 +64,10 @@ summary = {
 codes = {c: {**v, "sev": sorted(v["sev"])} for c, v in sorted(per_code.items())}
 pathlib.Path(out).write_text(json.dumps({"summary": summary, "codes": codes, "files": files}, indent=1), encoding="utf-8")
 print(json.dumps(summary))
+if not files:
+    # A failed fetch or a wrong folder must not pass as "0 of 0 identical".
+    print("no <model>.report.json pairs found under", root)
+    sys.exit(1)
 if require_exact and summary["exact"] != summary["files"]:
     for f in files:
         if not f.get("exact"):

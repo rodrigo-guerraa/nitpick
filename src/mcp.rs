@@ -3,28 +3,54 @@
 use crate::json::{self, Value};
 use crate::report::q;
 use crate::{Options, validate_path};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
+/// Revisions this server can speak (it only offers tools, which all three define alike). A
+/// client asking for anything else is answered with the newest, as the specification says.
+const SUPPORTED_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+/// Longest request line accepted. A request holds a method and a path, never megabytes.
+const MAX_LINE: u64 = 1 << 20;
 
 const TOOLS: &str = r#"[{"name":"gltf_validate","description":"Validate a .glb/.gltf file against glTF 2.0. Returns a JSON report: issues with code, severity (0 error,1 warning,2 info,3 hint) and JSON pointer.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"strict":{"type":"boolean","description":"fail on warnings"}},"required":["path"]}}]"#;
 
 /// Serve until stdin closes. `root` limits which files the tool may read.
 pub fn serve(root: Option<PathBuf>) -> std::io::Result<()> {
-    let stdin = std::io::stdin();
+    let mut input = std::io::stdin().lock();
     let mut out = std::io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        // Read at most MAX_LINE + 1 bytes of a line, so a client cannot make the server
+        // buffer an endless one.
+        let n = (&mut input).take(MAX_LINE + 1).read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            return Ok(());
         }
-        if let Some(reply) = handle(&line, root.as_ref()) {
+        let reply = if buf.len() as u64 > MAX_LINE && buf.last() != Some(&b'\n') {
+            // Drop the rest of the oversized line, then say so.
+            let mut rest = Vec::new();
+            loop {
+                rest.clear();
+                let m = (&mut input).take(MAX_LINE).read_until(b'\n', &mut rest)?;
+                if m == 0 || rest.last() == Some(&b'\n') {
+                    break;
+                }
+            }
+            Some(error_reply("null", -32600, "Request too large"))
+        } else {
+            match std::str::from_utf8(&buf) {
+                Ok(line) if line.trim().is_empty() => None,
+                Ok(line) => handle(line.trim_end_matches(['\r', '\n']), root.as_ref()),
+                Err(_) => Some(error_reply("null", -32700, "Parse error")),
+            }
+        };
+        if let Some(reply) = reply {
             writeln!(out, "{reply}")?;
             out.flush()?;
         }
     }
-    Ok(())
 }
 
 /// Handles one JSON-RPC message; returns the reply line, or `None` for notifications.
@@ -34,9 +60,13 @@ pub fn handle(line: &str, root: Option<&PathBuf>) -> Option<String> {
         Ok(m) => m,
         Err(_) => return Some(error_reply("null", -32700, "Parse error")),
     };
+    if msg.as_object().is_none() {
+        // Batches and bare values are not requests this server takes.
+        return Some(error_reply("null", -32600, "Invalid Request"));
+    }
     let id = match msg.get("id") {
         None => return None, // notification, e.g. notifications/initialized
-        Some(Value::Number(n)) => format!("{}", n.value),
+        Some(Value::Number(n)) if n.value.is_finite() => format!("{}", n.value),
         Some(Value::String(s)) => q(s),
         Some(_) => "null".to_string(),
     };
@@ -47,6 +77,7 @@ pub fn handle(line: &str, root: Option<&PathBuf>) -> Option<String> {
                 .get("params")
                 .and_then(|p| p.get("protocolVersion"))
                 .and_then(Value::as_str)
+                .filter(|v| SUPPORTED_VERSIONS.contains(v))
                 .unwrap_or(PROTOCOL_VERSION);
             format!(
                 r#"{{"protocolVersion":{},"capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"nitpick","version":"{}"}}}}"#,
@@ -56,7 +87,14 @@ pub fn handle(line: &str, root: Option<&PathBuf>) -> Option<String> {
         }
         "ping" => "{}".to_string(),
         "tools/list" => format!(r#"{{"tools":{TOOLS}}}"#),
-        "tools/call" => call(msg.get("params"), root),
+        "tools/call" => {
+            let name = msg.get("params").and_then(|p| p.get("name")).and_then(Value::as_str);
+            if name != Some("gltf_validate") {
+                // A protocol error, not a tool result: the tool does not exist.
+                return Some(error_reply(&id, -32602, "Unknown tool"));
+            }
+            call(msg.get("params"), root)
+        }
         _ => return Some(error_reply(&id, -32601, "Method not found")),
     };
     Some(format!(
@@ -72,9 +110,6 @@ fn call(params: Option<&Value>, root: Option<&PathBuf>) -> String {
         )
     };
     let params = params.unwrap_or(&Value::Null);
-    if params.get("name").and_then(Value::as_str) != Some("gltf_validate") {
-        return tool_result("Unknown tool.", true);
-    }
     let args = params.get("arguments").unwrap_or(&Value::Null);
     let Some(path) = args.get("path").and_then(Value::as_str) else {
         return tool_result("Missing required argument 'path'.", true);

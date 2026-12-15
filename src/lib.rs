@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone)]
 pub struct Options {
     /// Stop recording after this many issues (the Khronos validator also defaults to 100).
+    /// Later errors and warnings are still counted for `Report::passes`.
     pub max_issues: usize,
     /// Force GLB (`Some(true)`) or JSON (`Some(false)`) parsing. `None` sniffs the magic bytes.
     /// The CLI sets this from the file extension, as the Khronos validator does.
@@ -53,30 +54,40 @@ pub fn validate(bytes: &[u8], uri: &str, resolver: &mut dyn Resolver, opts: &Opt
     } else {
         "model/gltf+json"
     };
-    let finish = |sink: report::Sink, info| Report {
+    let finish = |mut sink: report::Sink, info| {
+        sink.finalize();
+        Report {
         uri: uri.to_string(),
         mime_type,
         issues: sink.issues,
         truncated: sink.truncated,
+        dropped_errors: sink.dropped_errors,
+        dropped_warnings: sink.dropped_warnings,
         info,
+        }
     };
 
     let (json_bytes, bin) = if is_glb {
         match glb::parse(bytes, &mut sink) {
             Some(g) => (g.json, g.bin),
-            None => return finish(sink, Default::default()),
+            None => return finish(sink, None),
         }
     } else {
         (bytes, None)
     };
-    if json_bytes.starts_with(b"\xEF\xBB\xBF") {
-        sink.error(
-            "INVALID_JSON",
-            "",
-            "Invalid JSON data: a byte order mark is not allowed.",
-        );
-        return finish(sink, Default::default());
-    }
+    // A byte order mark is an error, but like Khronos (whose UTF-8 decoder skips it) nitpick
+    // goes on to validate what follows.
+    let json_bytes = match json_bytes.strip_prefix(b"\xEF\xBB\xBF") {
+        Some(rest) => {
+            sink.error(
+                "INVALID_JSON",
+                "",
+                "Invalid JSON data. Parser output: BOM found at the beginning of UTF-8 stream.",
+            );
+            rest
+        }
+        None => json_bytes,
+    };
     let text = match std::str::from_utf8(json_bytes) {
         Ok(t) => t,
         Err(e) => {
@@ -88,7 +99,7 @@ pub fn validate(bytes: &[u8], uri: &str, resolver: &mut dyn Resolver, opts: &Opt
                     e.valid_up_to()
                 ),
             );
-            return finish(sink, Default::default());
+            return finish(sink, None);
         }
     };
     let arena = json::Arena::default();
@@ -98,9 +109,14 @@ pub fn validate(bytes: &[u8], uri: &str, resolver: &mut dyn Resolver, opts: &Opt
             sink.error(
                 "INVALID_JSON",
                 "",
-                format!("Invalid JSON data: {} at byte {}.", e.message, e.offset),
+                // Khronos passes on the Dart JSON decoder's text, which has two messages.
+                format!(
+                    "Invalid JSON data. Parser output: FormatException: {} (at offset {})",
+                    if e.offset >= text.len() { "Unexpected end of input" } else { "Unexpected character" },
+                    e.offset
+                ),
             );
-            return finish(sink, Default::default());
+            return finish(sink, None);
         }
     };
     let mut ctx = validate::Ctx::new(&root, sink, is_glb, bin);
@@ -126,30 +142,67 @@ impl Resolver for FsResolver {
     fn load(&mut self, uri: &str) -> Option<Result<Vec<u8>, String>> {
         let path = self.base.join(uri);
         if let Some(root) = &self.root {
-            match path.canonicalize() {
-                Ok(p) if p.starts_with(root) => {}
-                Ok(_) => return Some(Err(format!("'{uri}' is outside the allowed root folder."))),
-                Err(e) => return Some(Err(format!("Cannot read '{uri}': {e}."))),
+            // An absolute or UNC path (`/etc/x`, `//server/share/x`, `C:x`) can never be inside
+            // the root. Refuse it by its text: `canonicalize` opens the path, and opening a UNC
+            // path makes Windows log in to whatever server the file names.
+            use std::path::Component;
+            if Path::new(uri).components().any(|c| matches!(c, Component::Prefix(_) | Component::RootDir)) {
+                return Some(Err(refused(uri)));
             }
+            // Read the resolved path, not the one that was checked: a link swapped in between
+            // the check and the read would otherwise be followed.
+            return Some(match path.canonicalize() {
+                Ok(p) if p.starts_with(root) => std::fs::read(&p).map_err(|_| refused(uri)),
+                _ => Err(refused(uri)),
+            });
         }
-        Some(std::fs::read(&path).map_err(|e| format!("Cannot read '{uri}': {e}.")))
+        Some(std::fs::read(&path).map_err(|e| match e.kind() {
+            // Khronos's wording for the common case.
+            std::io::ErrorKind::NotFound => format!("Resource not found ({uri})."),
+            _ => format!("Cannot read '{uri}': {e}."),
+        }))
     }
+}
+
+/// One message for "outside the root" and "does not exist", so a caller limited to a root
+/// cannot use the difference to find out which files exist elsewhere.
+fn refused(what: impl std::fmt::Display) -> String {
+    format!("'{what}' cannot be read: it does not exist or is outside the allowed root folder.")
+}
+
+/// True for a Windows network path (`\\server\share\..`). Opening one makes Windows log in to
+/// that server, so under a root it is refused before the file system is asked anything.
+fn is_network_path(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if let Some(Component::Prefix(p)) = path.components().next() {
+            return matches!(p.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..));
+        }
+    }
+    let _ = path;
+    false
 }
 
 /// Validate a file on disk, resolving external buffers and images next to it.
 pub fn validate_path(path: &Path, root: Option<PathBuf>, opts: &Options) -> Result<Report, String> {
+    let shown = path;
+    let mut resolved = path.to_path_buf();
     if let Some(r) = &root {
-        let p = path
-            .canonicalize()
-            .map_err(|e| format!("Cannot read '{}': {e}.", path.display()))?;
-        if !p.starts_with(r) {
-            return Err(format!(
-                "'{}' is outside the allowed root folder.",
-                path.display()
-            ));
+        if is_network_path(path) && !is_network_path(r) {
+            return Err(refused(shown.display()));
         }
+        // From here on the resolved path is used, so the file read is the file checked.
+        resolved = match path.canonicalize() {
+            Ok(p) if p.starts_with(r) => p,
+            _ => return Err(refused(shown.display())),
+        };
     }
-    let bytes = mmap::open(path).map_err(|e| format!("Cannot read '{}': {e}.", path.display()))?;
+    let path = resolved.as_path();
+    let bytes = mmap::open(path).map_err(|e| match root {
+        Some(_) => refused(shown.display()),
+        None => format!("Cannot read '{}': {e}.", shown.display()),
+    })?;
     let mut resolver = FsResolver::for_file(path, root);
     let mut opts = opts.clone();
     if opts.glb.is_none() {
@@ -165,7 +218,7 @@ pub fn validate_path(path: &Path, root: Option<PathBuf>, opts: &Options) -> Resu
     }
     Ok(validate(
         &bytes,
-        &path.display().to_string(),
+        &shown.display().to_string(),
         &mut resolver,
         &opts,
     ))

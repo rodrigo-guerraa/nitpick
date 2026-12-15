@@ -105,7 +105,8 @@ impl<'a> Arena<'a> {
 impl<'a> Value<'a> {
     pub fn get(&self, key: &str) -> Option<&Value<'a>> {
         match self {
-            Value::Object(members) => members.iter().find(|(k, _)| key_eq(k, key)).map(|(_, v)| v),
+            // The last duplicate wins, as in Dart's JSON decoder (and so in Khronos).
+            Value::Object(members) => members.iter().rfind(|(k, _)| key_eq(k, key)).map(|(_, v)| v),
             _ => None,
         }
     }

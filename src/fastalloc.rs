@@ -3,8 +3,10 @@
 //! Validation makes millions of short-lived small allocations (JSON pointers, messages,
 //! little vectors). The Windows heap spends ~80 ns on each malloc/free pair; this spends a
 //! few. Requests up to 1 KiB come from per-thread free lists in 8 size classes, refilled
-//! from 64 KiB slabs. Blocks of 64, 128 and 256 KiB (the JSON arena's chunks) are kept on
-//! free lists too once released. Everything else goes straight to the system allocator.
+//! from 64 KiB slabs. Requests up to 256 KiB (the JSON arena's chunks are the largest) are
+//! rounded up to a power of two, taken from the system one block at a time, and kept on free
+//! lists once released. Everything else (over 256 KiB, alignment over 16) goes straight to
+//! the system allocator.
 //! Freed blocks go onto the freeing thread's list, so memory can migrate between threads but
 //! is never handed out twice. Slabs are kept for the life of the process.
 
@@ -12,7 +14,12 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::UnsafeCell;
 use std::ptr::null_mut;
 
-const CLASSES: [usize; 11] = [16, 32, 64, 128, 192, 256, 512, 1024, 64 << 10, 128 << 10, 256 << 10];
+const N: usize = 16;
+#[rustfmt::skip]
+const CLASSES: [usize; N] = [
+    16, 32, 64, 128, 192, 256, 512, 1024,
+    2 << 10, 4 << 10, 8 << 10, 16 << 10, 32 << 10, 64 << 10, 128 << 10, 256 << 10,
+];
 /// Classes from here on are big blocks taken one at a time from the system and kept on the
 /// free list when released. The Windows heap would decommit them, and every reuse would then
 /// page-fault in fresh zeroed memory (~9,000 faults per 35 MB).
@@ -20,18 +27,20 @@ const FIRST_BIG: usize = 8;
 const SLAB: usize = 64 * 1024;
 
 struct Cache {
-    free: [*mut u8; 11], // intrusive singly linked lists: the first word of a free block is `next`
+    free: [*mut u8; N], // intrusive singly linked lists: the first word of a free block is `next`
 }
 
 thread_local! {
     // `const` init and no destructor: accessing it never allocates, so it is safe inside `alloc`.
-    static CACHE: UnsafeCell<Cache> = const { UnsafeCell::new(Cache { free: [null_mut(); 11] }) };
+    static CACHE: UnsafeCell<Cache> = const { UnsafeCell::new(Cache { free: [null_mut(); N] }) };
 }
 
 fn class(l: &Layout) -> Option<usize> {
     if l.align() > 16 {
         return None;
     }
+    // Classes above 1 KiB double, so a block is never more than twice the request. (They once
+    // jumped from 1 KiB to 64 KiB: a 1,025-byte request got, and kept, a 64 KiB block.)
     CLASSES.iter().position(|&c| l.size() <= c)
 }
 
@@ -91,6 +100,71 @@ unsafe impl GlobalAlloc for FastAlloc {
                     unsafe { self.dealloc(p, l) };
                 }
                 q
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn class_size(size: usize) -> Option<usize> {
+        class(&Layout::from_size_align(size, 8).unwrap()).map(|k| CLASSES[k])
+    }
+
+    #[test]
+    fn size_classes() {
+        assert_eq!(class_size(1), Some(16));
+        assert_eq!(class_size(129), Some(192));
+        assert_eq!(class_size(1024), Some(1024));
+        // Not rounded up to a 64 KiB block, as it once was.
+        assert_eq!(class_size(1025), Some(2 << 10));
+        assert_eq!(class_size(32 << 10), Some(32 << 10));
+        assert_eq!(class_size((32 << 10) + 1), Some(64 << 10));
+        assert_eq!(class_size(64 << 10), Some(64 << 10));
+        assert_eq!(class_size((64 << 10) + 1), Some(128 << 10));
+        assert_eq!(class_size(256 << 10), Some(256 << 10));
+        assert_eq!(class_size((256 << 10) + 1), None);
+        assert_eq!(class(&Layout::from_size_align(64, 32).unwrap()), None);
+        // Every class can hold what it is given, and big blocks are at most twice the request.
+        for size in 1..=(300usize << 10) {
+            if let Some(c) = class_size(size) {
+                assert!(size <= c);
+                assert!(c <= 1024 || size > c / 2);
+            }
+        }
+    }
+
+    /// Blocks keep their contents across realloc in every direction, and freed blocks can be
+    /// handed out again without overlapping live ones.
+    #[test]
+    fn realloc_and_reuse() {
+        let a = FastAlloc;
+        let sizes = [1usize, 16, 17, 200, 1024, 1025, 5000, 40_000, 70_000, 200_000, 300_000];
+        unsafe {
+            for &from in &sizes {
+                for &to in &sizes {
+                    let l = Layout::from_size_align(from, 8).unwrap();
+                    let p = a.alloc(l);
+                    assert!(!p.is_null() && (p as usize).is_multiple_of(16));
+                    for i in 0..from {
+                        p.add(i).write(i as u8);
+                    }
+                    let q = a.realloc(p, l, to);
+                    for i in 0..from.min(to) {
+                        assert_eq!(q.add(i).read(), i as u8, "{from} -> {to}");
+                    }
+                    a.dealloc(q, Layout::from_size_align(to, 8).unwrap());
+                }
+            }
+            let l = Layout::from_size_align(48, 8).unwrap();
+            let live: Vec<*mut u8> = (0..3000).map(|_| a.alloc(l)).collect();
+            let mut sorted = live.clone();
+            sorted.sort();
+            assert!(sorted.windows(2).all(|w| w[1] as usize - w[0] as usize >= 48));
+            for p in live {
+                a.dealloc(p, l);
             }
         }
     }

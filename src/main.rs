@@ -13,15 +13,15 @@ USAGE:
 OPTIONS:
     --json          Print the Khronos-style JSON report
     --strict        Fail on warnings as well as errors
-    --max-issues N  Stop recording after N issues (default 100)
+    --max-issues N  Stop recording after N issues (default 100, 0 = no limit)
     --threads N     Validate N files at a time (default 0 = one per CPU core)
-    --root DIR      Refuse to read files outside DIR
+    --root DIR      Refuse to read files outside DIR (with --mcp: default is the current folder)
     --mcp           Run as an MCP server on stdio
     -V, --version   Print version
 
 A folder is searched recursively for .gltf and .glb files (symbolic links are not followed).
 
-EXIT CODES: 0 valid, 1 invalid, 2 usage or read error";
+EXIT CODES: 0 valid, 1 invalid, 2 usage error or a file that could not be read";
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
@@ -35,7 +35,8 @@ fn main() -> ExitCode {
             "--strict" => strict = true,
             "--mcp" => mcp = true,
             "--max-issues" => match args.next().and_then(|n| n.parse().ok()) {
-                Some(n) => opts.max_issues = n,
+                // 0 means no limit, as in the Khronos validator's `max-issues: 0`.
+                Some(n) => opts.max_issues = if n == 0 { usize::MAX } else { n },
                 None => return usage("--max-issues needs a number"),
             },
             "--threads" => match args.next().and_then(|n| n.parse().ok()) {
@@ -72,6 +73,15 @@ fn main() -> ExitCode {
         }
     }
     if mcp {
+        // The client chooses the paths, so the server never runs without a limit: with no
+        // --root it may only read under the folder it was started in.
+        let root = match root.map(Ok).unwrap_or_else(|| std::env::current_dir().and_then(|d| d.canonicalize())) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                eprintln!("nitpick: cannot resolve the current folder: {e}");
+                return ExitCode::from(2);
+            }
+        };
         return match nitpick::mcp::serve(root) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -89,6 +99,7 @@ fn main() -> ExitCode {
     use std::io::Write;
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     let mut code = ExitCode::SUCCESS;
+    let mut unreadable = false;
     for r in results {
         match r {
             Ok(report) => {
@@ -102,14 +113,15 @@ fn main() -> ExitCode {
                 }
             }
             Err(e) => {
+                // Keep going: the other files' reports are still wanted. Exit 2 at the end.
                 let _ = out.flush();
                 eprintln!("nitpick: {e}");
-                return ExitCode::from(2);
+                unreadable = true;
             }
         }
     }
     let _ = out.flush();
-    code
+    if unreadable { ExitCode::from(2) } else { code }
 }
 
 fn validate_all(

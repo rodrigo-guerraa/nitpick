@@ -39,20 +39,75 @@ pub enum Req {
 }
 pub use Req::{Optional, Required};
 
+/// A number in a message, the way Khronos (Dart) prints it: `Infinity`, not Rust's `inf`.
+pub fn num(x: impl std::borrow::Borrow<f64>) -> String {
+    let x = *x.borrow();
+    if x.is_nan() {
+        "NaN".into()
+    } else if x.is_infinite() {
+        if x > 0.0 { "Infinity" } else { "-Infinity" }.into()
+    } else {
+        x.to_string()
+    }
+}
+
+/// A list of allowed values as Khronos prints it: `('a', 'b')` or `(1, 2)`.
+pub fn one_of<T: std::fmt::Display>(list: &[T], quoted: bool) -> String {
+    let q = if quoted { "'" } else { "" };
+    let items: Vec<String> = list.iter().map(|v| format!("{q}{v}{q}")).collect();
+    format!("({})", items.join(", "))
+}
+
+const PHASES: usize = 4;
+
+/// The Khronos validator works in phases, and its report lists issues in that order: first
+/// everything found in the JSON, then loading buffers and images, then the accessor data,
+/// then checks that need loaded images. nitpick finds these interleaved, so each issue is
+/// filed under its phase by code and the report is ordered at the end.
+fn phase_of(code: &str) -> u8 {
+    match code {
+        "IO_ERROR" | "BUFFER_BYTE_LENGTH_MISMATCH" | "BUFFER_GLB_CHUNK_TOO_BIG" | "BUFFER_MISSING_GLB_DATA" | "IMAGE_DATA_INVALID"
+        | "IMAGE_MIME_TYPE_INVALID" | "IMAGE_UNEXPECTED_EOS" | "IMAGE_UNRECOGNIZED_FORMAT" | "IMAGE_NON_ENABLED_MIME_TYPE"
+        | "IMAGE_NPOT_DIMENSIONS" | "IMAGE_FEATURES_UNSUPPORTED" => 1,
+        "ACCESSOR_MIN_MISMATCH" | "ACCESSOR_MAX_MISMATCH" | "ACCESSOR_ELEMENT_OUT_OF_MIN_BOUND" | "ACCESSOR_ELEMENT_OUT_OF_MAX_BOUND"
+        | "ACCESSOR_VECTOR3_NON_UNIT" | "ACCESSOR_INVALID_SIGN" | "ACCESSOR_ANIMATION_SAMPLER_OUTPUT_NON_NORMALIZED_QUATERNION"
+        | "ACCESSOR_NON_CLAMPED" | "ACCESSOR_INVALID_FLOAT" | "ACCESSOR_INDEX_OOB" | "ACCESSOR_INDEX_TRIANGLE_DEGENERATE"
+        | "ACCESSOR_INDEX_PRIMITIVE_RESTART" | "ACCESSOR_ANIMATION_INPUT_NEGATIVE" | "ACCESSOR_ANIMATION_INPUT_NON_INCREASING"
+        | "ACCESSOR_SPARSE_INDICES_NON_INCREASING" | "ACCESSOR_SPARSE_INDEX_OOB" | "ACCESSOR_INVALID_IBM" | "ACCESSOR_JOINTS_INDEX_OOB"
+        | "ACCESSOR_JOINTS_INDEX_DUPLICATE" | "ACCESSOR_WEIGHTS_NEGATIVE" | "ACCESSOR_WEIGHTS_NON_NORMALIZED"
+        | "ACCESSOR_JOINTS_USED_ZERO_WEIGHT" => 2,
+        "TEXTURE_INVALID_IMAGE_MIME_TYPE" => 3,
+        _ => 0,
+    }
+}
+
 /// Collects issues. Its typed readers check a property and report what is wrong in one call,
 /// so validation code reads as a list of rules.
 pub struct Sink {
     pub issues: Vec<Issue>,
+    /// The phase of each issue in `issues` (see `phase_of`).
+    phases: Vec<u8>,
+    /// Issues kept so far per phase. Each phase may keep up to `max_issues`: the report is
+    /// cut to the limit only after the phases are put in order (`finalize`).
+    kept: [usize; PHASES],
     pub max_issues: usize,
     pub truncated: bool,
+    /// Errors and warnings that arrived after the limit. They are not listed, but the
+    /// verdict must still count them: a file is not valid because its error was issue 101.
+    pub dropped_errors: usize,
+    pub dropped_warnings: usize,
 }
 
 impl Sink {
     pub fn new(max_issues: usize) -> Self {
         Sink {
             issues: Vec::new(),
+            phases: Vec::new(),
+            kept: [0; PHASES],
             max_issues,
             truncated: false,
+            dropped_errors: 0,
+            dropped_warnings: 0,
         }
     }
 
@@ -64,16 +119,63 @@ impl Sink {
         message: impl Into<String>,
     ) {
         let severity = crate::codes::official_severity(code).unwrap_or(severity);
-        if self.issues.len() >= self.max_issues {
-            self.truncated = true;
+        let phase = phase_of(code);
+        if self.kept[phase as usize] >= self.max_issues {
+            self.drop_one(severity);
             return;
         }
+        self.kept[phase as usize] += 1;
+        self.phases.push(phase);
         self.issues.push(Issue {
             code,
             severity,
             pointer: pointer.into(),
             message: message.into(),
         });
+    }
+
+    /// How many more issues of `code`'s phase can still be kept.
+    pub fn room(&self, code: &str) -> usize {
+        self.max_issues.saturating_sub(self.kept[phase_of(code) as usize])
+    }
+
+    /// Puts the issues in phase order (keeping the order found within a phase) and applies
+    /// the limit to the whole list. Call once, when validation is over.
+    pub fn finalize(&mut self) {
+        if self.phases.windows(2).any(|w| w[0] > w[1]) {
+            let mut order: Vec<usize> = (0..self.issues.len()).collect();
+            order.sort_by_key(|&i| self.phases[i]); // stable
+            let mut old: Vec<Option<Issue>> = std::mem::take(&mut self.issues).into_iter().map(Some).collect();
+            self.issues = order.iter().map(|&i| old[i].take().expect("each index once")).collect();
+            self.phases.sort();
+        }
+        if self.issues.len() > self.max_issues {
+            for cut in self.issues.split_off(self.max_issues) {
+                self.drop_one(cut.severity);
+            }
+            self.phases.truncate(self.max_issues);
+        }
+    }
+
+    fn drop_one(&mut self, severity: Severity) {
+        self.truncated = true;
+        match severity {
+            Severity::Error => self.dropped_errors += 1,
+            Severity::Warning => self.dropped_warnings += 1,
+            _ => {}
+        }
+    }
+
+    /// Like `push`, but the pointer and message are built only if the issue will be recorded.
+    /// For checks that can fire once per vertex or index: a mesh with two million bad normals
+    /// must not format two million messages to keep a hundred.
+    pub fn lazy(&mut self, severity: Severity, code: &'static str, build: impl FnOnce() -> (String, String)) {
+        if self.kept[phase_of(code) as usize] >= self.max_issues {
+            self.drop_one(crate::codes::official_severity(code).unwrap_or(severity));
+        } else {
+            let (pointer, message) = build();
+            self.push(severity, code, pointer, message);
+        }
     }
     pub fn error(
         &mut self,
@@ -118,8 +220,8 @@ impl Sink {
                 "TYPE_MISMATCH",
                 ptr,
                 format!(
-                    "Type mismatch. Array element {} is not an 'object'.",
-                    v.type_name()
+                    "Type mismatch. Property value {} is not a 'object'.",
+                    crate::validate::dart_value(v)
                 ),
             );
             return false;
@@ -149,7 +251,7 @@ impl Sink {
             self.error(
                 "TYPE_MISMATCH",
                 format!("{ptr}/extensions"),
-                "Type mismatch: expected 'object'.",
+                format!("Type mismatch. Property value {} is not a 'object'.", crate::validate::dart_value(ext)),
             );
         }
         true
@@ -179,7 +281,7 @@ impl Sink {
             format!("{ptr}/{key}"),
             format!(
                 "Type mismatch. Property value {} is not a '{want}'.",
-                v.type_name()
+                crate::validate::dart_value(v)
             ),
         );
     }
@@ -193,7 +295,7 @@ impl Sink {
                     Value::Number(n) if n.value.fract() == 0.0 => self.error(
                         "VALUE_NOT_IN_RANGE",
                         format!("{ptr}/{key}"),
-                        format!("Value {} is out of range.", n.value),
+                        format!("Value {} is out of range.", crate::report::num(n.value)),
                     ),
                     _ => self.mismatch(ptr, key, v, "integer"),
                 }
@@ -224,7 +326,7 @@ impl Sink {
                 self.error(
                     "VALUE_NOT_IN_RANGE",
                     format!("{ptr}/{key}"),
-                    format!("Value {x} is out of range."),
+                    format!("Value {} is out of range.", crate::report::num(x)),
                 );
                 None
             }
@@ -321,7 +423,7 @@ impl Sink {
                     self.error(
                         "VALUE_NOT_IN_RANGE",
                         format!("{ptr}/{key}/{i}"),
-                        format!("Value {x} is out of range."),
+                        format!("Value {} is out of range.", crate::report::num(x)),
                     );
                     finite = false;
                 }
@@ -329,7 +431,7 @@ impl Sink {
                     self.error(
                         "ARRAY_TYPE_MISMATCH",
                         format!("{ptr}/{key}/{i}"),
-                        "Type mismatch. Array element is not a 'number'.",
+                        format!("Type mismatch. Array element {} is not a 'number'.", crate::validate::dart_value(it)),
                     );
                     return None;
                 }
@@ -351,7 +453,7 @@ impl Sink {
             self.error(
                 "VALUE_NOT_IN_LIST",
                 format!("{ptr}/{key}"),
-                format!("Invalid value {n}. Valid values are {list:?}."),
+                format!("Invalid value {n}. Valid values are {}.", one_of(list, false)),
             );
             return None;
         }
@@ -371,7 +473,7 @@ impl Sink {
             self.error(
                 "VALUE_NOT_IN_LIST",
                 format!("{ptr}/{key}"),
-                format!("Invalid value '{s}'. Valid values are {list:?}."),
+                format!("Invalid value '{s}'. Valid values are {}.", one_of(list, true)),
             );
             return None;
         }
@@ -383,6 +485,9 @@ impl Sink {
 #[derive(Debug, Default, Clone)]
 pub struct Info {
     pub version: Option<String>,
+    pub min_version: Option<String>,
+    /// Every buffer and image object, in that order.
+    pub resources: Vec<Resource>,
     pub generator: Option<String>,
     pub extensions_used: Vec<String>,
     pub extensions_required: Vec<String>,
@@ -395,6 +500,66 @@ pub struct Info {
     pub draw_call_count: usize,
     pub total_vertex_count: u64,
     pub total_triangle_count: u64,
+    /// Largest number of TEXCOORD sets, joint influences (4 per JOINTS set) and attributes
+    /// on any one primitive.
+    pub max_uvs: usize,
+    pub max_influences: usize,
+    pub max_attributes: usize,
+}
+
+/// One buffer or image of the asset, as listed under `info.resources` in the report.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Resource {
+    pub pointer: String,
+    pub mime_type: Option<&'static str>,
+    /// `data-uri`, `buffer-view`, `glb` or `external`.
+    pub storage: Option<&'static str>,
+    pub uri: Option<String>,
+    /// Bytes actually loaded (buffers only).
+    pub byte_length: Option<u64>,
+    pub image: Option<ImageFacts>,
+}
+
+/// What an image header says: size, pixel layout, colour information, bits per channel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageFacts {
+    pub width: u32,
+    pub height: u32,
+    pub format: Option<&'static str>,
+    pub primaries: Option<&'static str>,
+    pub transfer: Option<&'static str>,
+    pub bits: u8,
+}
+
+impl Resource {
+    fn to_json(&self) -> String {
+        let mut s = format!("{{\"pointer\":{}", q(&self.pointer));
+        let mut text = |key: &str, v: Option<&str>| {
+            if let Some(v) = v {
+                let _ = write!(s, ",\"{key}\":{}", q(v));
+            }
+        };
+        text("mimeType", self.mime_type);
+        text("storage", self.storage);
+        text("uri", self.uri.as_deref());
+        if let Some(n) = self.byte_length {
+            let _ = write!(s, ",\"byteLength\":{n}");
+        }
+        if let Some(i) = &self.image {
+            let _ = write!(s, ",\"image\":{{\"width\":{},\"height\":{}", i.width, i.height);
+            for (key, v) in [("format", i.format), ("primaries", i.primaries), ("transfer", i.transfer)] {
+                if let Some(v) = v {
+                    let _ = write!(s, ",\"{key}\":{}", q(v));
+                }
+            }
+            if i.bits > 0 {
+                let _ = write!(s, ",\"bits\":{}", i.bits);
+            }
+            s.push('}');
+        }
+        s.push('}');
+        s
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -403,7 +568,12 @@ pub struct Report {
     pub mime_type: &'static str,
     pub issues: Vec<Issue>,
     pub truncated: bool,
-    pub info: Info,
+    /// Errors and warnings found after the issue limit: not listed, but counted by `passes`.
+    pub dropped_errors: usize,
+    pub dropped_warnings: usize,
+    /// Asset statistics. `None` when validation stopped before reading the asset (broken
+    /// container or JSON, or an asset version other than 2.x), as in the Khronos report.
+    pub info: Option<Info>,
 }
 
 impl Report {
@@ -411,9 +581,10 @@ impl Report {
         self.issues.iter().filter(|i| i.severity == s).count()
     }
 
-    /// Fails on errors; with `strict`, warnings fail too.
+    /// Fails on errors; with `strict`, warnings fail too. Issues cut off by the limit count.
     pub fn passes(&self, strict: bool) -> bool {
-        self.count(Severity::Error) == 0 && (!strict || self.count(Severity::Warning) == 0)
+        self.count(Severity::Error) + self.dropped_errors == 0
+            && (!strict || self.count(Severity::Warning) + self.dropped_warnings == 0)
     }
 
     pub fn to_text(&self) -> String {
@@ -478,21 +649,32 @@ impl Report {
                 q(&i.pointer)
             );
         }
-        let _ = write!(s, "],\"truncated\":{}}},", self.truncated);
-        let f = &self.info;
+        let _ = write!(s, "],\"truncated\":{}}}", self.truncated);
+        let Some(f) = &self.info else {
+            s.push('}');
+            return s;
+        };
         let opt = |o: &Option<String>| o.as_deref().map(q).unwrap_or_else(|| "null".into());
-        let list =
-            |v: &[String]| format!("[{}]", v.iter().map(|x| q(x)).collect::<Vec<_>>().join(","));
+        // Like Khronos, the report leaves out a generator or extension list the file lacks.
+        let list = |key: &str, v: &[String]| match v {
+            [] => String::new(),
+            _ => format!("\"{key}\":[{}],", v.iter().map(|x| q(x)).collect::<Vec<_>>().join(",")),
+        };
         let _ = write!(
             s,
-            "\"info\":{{\"version\":{},\"generator\":{},\"extensionsUsed\":{},\"extensionsRequired\":{},\
+            ",\"info\":{{\"version\":{},{}{}{}{}{}\
              \"animationCount\":{},\"materialCount\":{},\"hasMorphTargets\":{},\"hasSkins\":{},\
              \"hasTextures\":{},\"hasDefaultScene\":{},\"drawCallCount\":{},\"totalVertexCount\":{},\
-             \"totalTriangleCount\":{}}}}}",
+             \"totalTriangleCount\":{},\"maxUVs\":{},\"maxInfluences\":{},\"maxAttributes\":{}}}}}",
             opt(&f.version),
-            opt(&f.generator),
-            list(&f.extensions_used),
-            list(&f.extensions_required),
+            f.min_version.as_deref().map(|m| format!("\"minVersion\":{},", q(m))).unwrap_or_default(),
+            f.generator.as_deref().map(|g| format!("\"generator\":{},", q(g))).unwrap_or_default(),
+            list("extensionsUsed", &f.extensions_used),
+            list("extensionsRequired", &f.extensions_required),
+            match f.resources.as_slice() {
+                [] => String::new(),
+                all => format!("\"resources\":[{}],", all.iter().map(Resource::to_json).collect::<Vec<_>>().join(",")),
+            },
             f.animation_count,
             f.material_count,
             f.has_morph_targets,
@@ -501,7 +683,10 @@ impl Report {
             f.has_default_scene,
             f.draw_call_count,
             f.total_vertex_count,
-            f.total_triangle_count
+            f.total_triangle_count,
+            f.max_uvs,
+            f.max_influences,
+            f.max_attributes
         );
         s
     }

@@ -139,7 +139,7 @@ fn esc_join(ptr: &str, key: &str) -> String {
 
 impl Ctx<'_, '_> {
     pub(super) fn loaded(&self, name: &str) -> bool {
-        SUPPORTED.contains(&name) && self.ext_used.iter().any(|u| u == name)
+        SUPPORTED.contains(&name) && self.ext_set.contains(name)
     }
 
     /// Placement rules for one `extensions` object; called by the tree walk.
@@ -173,11 +173,11 @@ impl Ctx<'_, '_> {
     pub(super) fn float(&mut self, o: &Value, ptr: &str, key: &str, b: Bounds) -> Option<f64> {
         let v = o.get(key)?;
         let Some(x) = v.as_f64() else {
-            self.sink.error("TYPE_MISMATCH", esc_join(ptr, key), format!("Type mismatch. Property value {} is not a 'number'.", v.type_name()));
+            self.sink.error("TYPE_MISMATCH", esc_join(ptr, key), format!("Type mismatch. Property value {} is not a 'number'.", crate::validate::dart_value(v)));
             return None;
         };
         if Some(x) != b.standalone && (x < b.min || x <= b.excl_min || x > b.max || x >= b.excl_max) {
-            self.sink.error("VALUE_NOT_IN_RANGE", esc_join(ptr, key), format!("Value {} is out of range.", dart(x)));
+            self.sink.error("VALUE_NOT_IN_RANGE", esc_join(ptr, key), format!("Value {} is out of range.", crate::validate::dart_value(v)));
             return None;
         }
         Some(x)
@@ -188,7 +188,7 @@ impl Ctx<'_, '_> {
         let v = o.get(key)?;
         let kp = esc_join(ptr, key);
         let Some(items) = v.as_array() else {
-            self.sink.error("TYPE_MISMATCH", kp, format!("Type mismatch. Property value {} is not a 'array'.", v.type_name()));
+            self.sink.error("TYPE_MISMATCH", kp, format!("Type mismatch. Property value {} is not a 'array'.", crate::validate::dart_value(v)));
             return None;
         };
         if items.is_empty() {
@@ -205,13 +205,13 @@ impl Ctx<'_, '_> {
             match it.as_f64() {
                 Some(x) => {
                     if x.is_infinite() || x < lo || x > hi {
-                        self.sink.error("VALUE_NOT_IN_RANGE", join_idx(&kp, i), format!("Value {} is out of range.", dart(x)));
+                        self.sink.error("VALUE_NOT_IN_RANGE", join_idx(&kp, i), format!("Value {} is out of range.", crate::validate::dart_value(it)));
                         bad = true;
                     }
                     out.push(x);
                 }
                 None => {
-                    self.sink.error("ARRAY_TYPE_MISMATCH", kp.clone(), format!("Type mismatch. Array element {} is not a 'number'.", it.type_name()));
+                    self.sink.error("ARRAY_TYPE_MISMATCH", kp.clone(), format!("Type mismatch. Array element {} is not a 'number'.", crate::validate::dart_value(it)));
                     bad = true;
                 }
             }
@@ -225,7 +225,7 @@ impl Ctx<'_, '_> {
         let mut bad = false;
         for it in items {
             if it.as_object().is_none() {
-                self.sink.error("ARRAY_TYPE_MISMATCH", esc_join(ptr, key), format!("Type mismatch. Array element {} is not a 'object'.", it.type_name()));
+                self.sink.error("ARRAY_TYPE_MISMATCH", esc_join(ptr, key), format!("Type mismatch. Array element {} is not a 'object'.", crate::validate::dart_value(it)));
                 bad = true;
             }
         }
@@ -247,7 +247,7 @@ impl Ctx<'_, '_> {
                 None
             }
             _ => {
-                self.sink.error("TYPE_MISMATCH", esc_join(ptr, key), format!("Type mismatch. Property value {} is not a 'integer'.", v.type_name()));
+                self.sink.error("TYPE_MISMATCH", esc_join(ptr, key), format!("Type mismatch. Property value {} is not a 'integer'.", crate::validate::dart_value(v)));
                 None
             }
         }
@@ -275,7 +275,7 @@ impl Ctx<'_, '_> {
             }
             _ => {}
         }
-        let tc = self.sink.uint(t, &tp, "texCoord", Optional).unwrap_or(0) as usize;
+        let tc = us(self.sink.uint(t, &tp, "texCoord", Optional).unwrap_or(0));
         let mut out = vec![(tp.clone(), tc)];
         if let Some(tt) = self.ext_body(t, "KHR_texture_transform") {
             let ep = format!("{tp}/extensions/KHR_texture_transform");
@@ -285,7 +285,7 @@ impl Ctx<'_, '_> {
                 self.float_list(tt, &ep, "scale", 2, f64::NEG_INFINITY, f64::INFINITY);
                 // The transform's texCoord overrides the binding's: both must exist.
                 if let Some(n) = self.sink.uint(tt, &ep, "texCoord", Optional) {
-                    out.push((ep, n as usize));
+                    out.push((ep, us(n)));
                 }
             }
         }
@@ -478,7 +478,7 @@ impl Ctx<'_, '_> {
                     if let Some(s) = self.sink.field(l, &lp, "spot", Required) {
                         let sp = join(&lp, "spot");
                         if s.as_object().is_none() {
-                            self.sink.error("TYPE_MISMATCH", sp, format!("Type mismatch. Property value {} is not a 'object'.", s.type_name()));
+                            self.sink.error("TYPE_MISMATCH", sp, format!("Type mismatch. Property value {} is not a 'object'.", crate::validate::dart_value(s)));
                         } else {
                             self.sink.props(s, &sp, &["innerConeAngle", "outerConeAngle"]);
                             let inner = if s.get("innerConeAngle").is_some() {

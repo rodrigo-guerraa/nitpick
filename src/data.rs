@@ -16,6 +16,13 @@ pub const COMPONENT_TYPES: [u64; 6] = [
 ];
 pub const TYPES: [&str; 7] = ["SCALAR", "VEC2", "VEC3", "VEC4", "MAT2", "MAT3", "MAT4"];
 
+/// A JSON integer (up to 2^53) as a `usize`. On 32-bit targets such as wasm32 a plain `as`
+/// cast would wrap (2^32 + 3 becomes 3) and a broken file would look valid; this saturates, so
+/// the value stays too big for whatever it is checked against.
+pub fn us(n: u64) -> usize {
+    usize::try_from(n).unwrap_or(usize::MAX)
+}
+
 pub fn component_size(ct: u64) -> usize {
     match ct {
         BYTE | UNSIGNED_BYTE => 1,
@@ -90,10 +97,12 @@ impl Layout {
 pub struct Accessor {
     pub ct: u64,
     pub ty: &'static str,
-    pub count: usize,
+    /// Sizes from the JSON stay 64-bit (they go up to 2^53), so a 32-bit build such as wasm32
+    /// reports exactly what a 64-bit one does. They become `usize` only to slice real data.
+    pub count: u64,
     pub normalized: bool,
     pub buffer_view: Option<usize>,
-    pub byte_offset: usize,
+    pub byte_offset: u64,
     pub min: Option<Vec<f64>>,
     pub max: Option<Vec<f64>>,
     pub sparse: bool,

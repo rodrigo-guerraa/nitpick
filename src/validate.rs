@@ -77,7 +77,6 @@ const ROOT_PROPS: [&str; 17] = [
     "extensionsRequired",
 ];
 
-/// Extensions whose rules nitpick applies. Anything else is reported as UNSUPPORTED_EXTENSION (info).
 /// One step of a JSON pointer, kept borrowed until a message needs the text.
 #[derive(Clone, Copy)]
 enum Seg<'a> {
@@ -111,7 +110,7 @@ fn join_idx(base: &str, i: usize) -> String {
     let mut s = String::with_capacity(base.len() + 21);
     s.push_str(base);
     s.push('/');
-    // SAFETY-free: ASCII digits are valid UTF-8.
+    // ASCII digits are always valid UTF-8, so this cannot fail.
     s.push_str(std::str::from_utf8(&digits[at..]).unwrap());
     s
 }
@@ -136,6 +135,17 @@ enum Usage {
     Other,
 }
 
+impl Usage {
+    /// The name Khronos uses in messages.
+    fn name(self) -> &'static str {
+        match self {
+            Usage::Vertex => "VertexBuffer",
+            Usage::Index => "IndexBuffer",
+            Usage::Other => "Other",
+        }
+    }
+}
+
 
 const IDENTITY: [f64; 16] = [
     1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
@@ -143,9 +153,9 @@ const IDENTITY: [f64; 16] = [
 
 struct BufferView {
     buffer: usize,
-    offset: usize,
-    length: usize,
-    stride: Option<usize>,
+    offset: u64,
+    length: u64,
+    stride: Option<u64>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -226,7 +236,89 @@ fn attribute_format_ok(sem: &str, a: &Accessor, quantized: bool) -> bool {
     }
 }
 
+/// A JSON value the way Dart prints it in Khronos's messages: a string in quotes, a list as
+/// `[a, b]`, a map as `{k: v}`, a whole number without a fraction.
+pub(crate) fn dart_value(v: &Value) -> String {
+    fn inner(v: &Value, out: &mut String) {
+        match v {
+            Value::Null => out.push_str("null"),
+            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Value::Number(n) if n.is_integer && n.value.abs() < 9.3e18 => out.push_str(&format!("{}", n.value as i64)),
+            Value::Number(n) => out.push_str(&vertex::dart(n.value)),
+            Value::String(s) => out.push_str(s),
+            Value::Array(items) => {
+                out.push('[');
+                for (i, it) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    inner(it, out);
+                }
+                out.push(']');
+            }
+            Value::Object(members) => {
+                out.push('{');
+                for (i, (k, it)) in members.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(k);
+                    out.push_str(": ");
+                    inner(it, out);
+                }
+                out.push('}');
+            }
+        }
+    }
+    match v {
+        Value::String(s) => format!("'{s}'"),
+        _ => {
+            let mut out = String::new();
+            inner(v, &mut out);
+            out
+        }
+    }
+}
+
+const F: u64 = FLOAT;
+/// Khronos's lists of valid accessor formats, in its order: (type, component type, normalized).
+type Formats = &'static [(&'static str, u64, bool)];
+const ATTRIBUTE_FORMATS: [(&str, Formats, Formats); 7] = [
+    ("POSITION", &[("VEC3", F, false)], &[("VEC3", BYTE, false), ("VEC3", BYTE, true), ("VEC3", UNSIGNED_BYTE, false), ("VEC3", UNSIGNED_BYTE, true), ("VEC3", SHORT, false), ("VEC3", SHORT, true), ("VEC3", UNSIGNED_SHORT, false), ("VEC3", UNSIGNED_SHORT, true)]),
+    ("NORMAL", &[("VEC3", F, false)], &[("VEC3", BYTE, true), ("VEC3", SHORT, true)]),
+    ("TANGENT", &[("VEC4", F, false)], &[("VEC4", BYTE, true), ("VEC4", SHORT, true)]),
+    ("TEXCOORD", &[("VEC2", F, false), ("VEC2", UNSIGNED_BYTE, true), ("VEC2", UNSIGNED_SHORT, true)], &[("VEC2", BYTE, false), ("VEC2", BYTE, true), ("VEC2", UNSIGNED_BYTE, false), ("VEC2", SHORT, false), ("VEC2", SHORT, true), ("VEC2", UNSIGNED_SHORT, false)]),
+    ("COLOR", &[("VEC3", F, false), ("VEC3", UNSIGNED_BYTE, true), ("VEC3", UNSIGNED_SHORT, true), ("VEC4", F, false), ("VEC4", UNSIGNED_BYTE, true), ("VEC4", UNSIGNED_SHORT, true)], &[]),
+    ("JOINTS", &[("VEC4", UNSIGNED_BYTE, false), ("VEC4", UNSIGNED_SHORT, false)], &[]),
+    ("WEIGHTS", &[("VEC4", F, false), ("VEC4", UNSIGNED_BYTE, true), ("VEC4", UNSIGNED_SHORT, true)], &[]),
+];
+const ROTATION_FORMATS: Formats = &[("VEC4", F, false), ("VEC4", UNSIGNED_BYTE, true), ("VEC4", BYTE, true), ("VEC4", UNSIGNED_SHORT, true), ("VEC4", SHORT, true)];
+const WEIGHTS_FORMATS: Formats = &[("SCALAR", F, false), ("SCALAR", UNSIGNED_BYTE, true), ("SCALAR", BYTE, true), ("SCALAR", UNSIGNED_SHORT, true), ("SCALAR", SHORT, true)];
+
+fn format_name(ty: &str, ct: u64, normalized: bool) -> String {
+    let ct = match ct {
+        BYTE => "BYTE",
+        UNSIGNED_BYTE => "UNSIGNED_BYTE",
+        SHORT => "SHORT",
+        UNSIGNED_SHORT => "UNSIGNED_SHORT",
+        UNSIGNED_INT => "UNSIGNED_INT",
+        _ => "FLOAT",
+    };
+    format!("{{{ty}, {ct}{}}}", if normalized { " normalized" } else { "" })
+}
+
+/// `('{VEC3, FLOAT}', '{VEC3, BYTE}')`: a list of formats as Khronos prints it.
+fn format_list(lists: &[Formats]) -> String {
+    let names: Vec<String> = lists.iter().flat_map(|l| l.iter()).map(|&(ty, ct, n)| format_name(ty, ct, n)).collect();
+    crate::report::one_of(&names, true)
+}
+
 fn describe(a: &Accessor) -> String {
+    format_name(a.ty, a.ct, a.normalized)
+}
+
+#[cfg(any())]
+fn describe_old(a: &Accessor) -> String {
     let ct = match a.ct {
         BYTE => "BYTE",
         UNSIGNED_BYTE => "UNSIGNED_BYTE",
@@ -251,13 +343,15 @@ pub(crate) struct Ctx<'r, 'd> {
     root: &'r Value<'d>,
     pub sink: Sink,
     pub info: Info,
+    /// Set when the root or the asset object is unusable and nothing else was read.
+    aborted: bool,
     len: [usize; 13],
     used: [Vec<bool>; 13],
     is_glb: bool,
     bin: Option<&'d [u8]>,
     /// GLB data is borrowed; data: URIs and external files are owned. `Cow` holds either.
     buffers: Vec<Option<Cow<'d, [u8]>>>,
-    buffer_len: Vec<Option<usize>>,
+    buffer_len: Vec<Option<u64>>,
     views: Vec<Option<BufferView>>,
     /// How each bufferView is used: from its `target`, else from its first use.
     view_usage: Vec<Option<Usage>>,
@@ -273,6 +367,14 @@ pub(crate) struct Ctx<'r, 'd> {
     parents: Vec<Option<usize>>,
     children: Vec<Vec<usize>>,
     ext_used: Vec<String>,
+    /// The same names as `ext_used`, for lookups (a file may declare tens of thousands).
+    ext_set: std::collections::HashSet<String>,
+    /// Per node: the node its parent links end at (see `compute_roots`).
+    node_roots: Vec<usize>,
+    /// Per node: true if its parent links run into a loop instead of ending at a root.
+    node_cyclic: Vec<bool>,
+    /// Per node: the nodes whose parent link points at it.
+    parent_kids: Vec<Vec<usize>>,
     quantized: bool,
     /// Element checks scheduled while reading the JSON, run at the end (see `vertex`).
     elem_checks: Vec<ElemCheck>,
@@ -289,6 +391,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
             root,
             sink,
             info: Info::default(),
+            aborted: false,
             len: [0; 13],
             used: std::array::from_fn(|_| Vec::new()),
             is_glb,
@@ -311,6 +414,10 @@ impl<'r, 'd> Ctx<'r, 'd> {
             parents: Vec::new(),
             children: Vec::new(),
             ext_used: Vec::new(),
+            ext_set: Default::default(),
+            node_roots: Vec::new(),
+            node_cyclic: Vec::new(),
+            parent_kids: Vec::new(),
             quantized: false,
         }
     }
@@ -321,12 +428,16 @@ impl<'r, 'd> Ctx<'r, 'd> {
             self.sink.error(
                 "TYPE_MISMATCH",
                 "",
-                "Type mismatch. JSON root is not an 'object'.",
+                format!("Type mismatch. Property value {} is not a 'object'.", dart_value(root)),
             );
+            self.aborted = true;
             return;
         }
         self.sink.props(root, "", &ROOT_PROPS);
-        self.asset();
+        if !self.asset() {
+            self.aborted = true;
+            return;
+        }
         for (c, name) in NAMES.iter().enumerate() {
             if let Some(items) = self.sink.array(root, "", name, Optional) {
                 self.len[c] = items.len();
@@ -348,7 +459,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
         let mut joints = vec![false; self.len[Nodes as usize]];
         for (_, sk, _) in items(root, Skins) {
             for j in sk.get("joints").and_then(Value::as_array).unwrap_or(&[]) {
-                if let Some(slot) = j.as_uint().and_then(|j| joints.get_mut(j as usize)) {
+                if let Some(slot) = j.as_uint().and_then(|j| joints.get_mut(us(j))) {
                     *slot = true;
                 }
             }
@@ -411,22 +522,25 @@ impl<'r, 'd> Ctx<'r, 'd> {
             return out;
         };
         out.reserve(items.len());
-        // A bitmap, not `out.contains`: a scene may list 10,000 root nodes.
-        let mut seen = vec![false; self.len[c as usize]];
+        // A bitmap, not `out.contains`: a scene may list 10,000 root nodes. But only for long
+        // lists: the bitmap is as big as the whole collection, and clearing one per node for
+        // its two or three children made 200,000 nodes cost 40 GB of memset.
+        let short = items.len() <= 16;
+        let mut seen = vec![false; if short { 0 } else { self.len[c as usize] }];
         for (j, it) in items.iter().enumerate() {
             let p = || format!("{ptr}/{key}/{j}");
             match it.as_uint() {
                 Some(n) => {
                     if let Some(k) = self.check_idx(n, p, c) {
-                        if seen[k] {
+                        let duplicate = if short { out.contains(&k) } else { std::mem::replace(&mut seen[k], true) };
+                        if duplicate {
                             self.sink.error("DUPLICATE_ELEMENTS", p(), "Duplicate element.");
                         } else {
-                            seen[k] = true;
                             out.push(k);
                         }
                     }
                 }
-                None => self.sink.error("ARRAY_TYPE_MISMATCH", p(), "Type mismatch. Array element is not an 'integer'."),
+                None => self.sink.error("ARRAY_TYPE_MISMATCH", p(), format!("Type mismatch. Array element {} is not a 'integer'.", dart_value(it))),
             }
         }
         out
@@ -439,24 +553,28 @@ impl<'r, 'd> Ctx<'r, 'd> {
             return None;
         }
         let bv = self.views.get(a.buffer_view?)?.as_ref()?;
-        let buf = self.buffers.get(bv.buffer)?.as_deref()?;
-        let start = bv.offset.checked_add(a.byte_offset)?;
-        let end = bv.offset.checked_add(bv.length)?;
-        let bytes = buf.get(start..end)?;
-        let stride = bv.stride.unwrap_or(a.layout.element_size);
-        let needed = stride
-            .checked_mul(a.count - 1)?
-            .checked_add(a.layout.last_size)?;
-        if bytes.len() < needed {
-            return None;
-        }
-        Some(View {
-            bytes,
-            stride,
-            count: a.count,
-            layout: a.layout,
-            normalized: a.normalized,
-        })
+        Self::view_over(self.view_slice(bv, a.byte_offset)?, bv.stride, a)
+    }
+
+    /// Bytes of a buffer view from `offset` to its end, if the buffer really holds them all.
+    /// This is where 64-bit sizes from the JSON become `usize`: one that does not fit cannot
+    /// be backed by data, so there is no slice.
+    fn view_slice(&self, v: &BufferView, offset: u64) -> Option<&[u8]> {
+        let buf = self.buffers.get(v.buffer)?.as_deref()?;
+        let start = usize::try_from(v.offset.checked_add(offset)?).ok()?;
+        let end = usize::try_from(v.offset.checked_add(v.length)?).ok()?;
+        buf.get(start..end)
+    }
+
+    /// A typed view of `a`'s elements over `bytes`, if every element lies inside them.
+    fn view_over<'b>(bytes: &'b [u8], stride: Option<u64>, a: &Accessor) -> Option<View<'b>> {
+        let stride = match stride {
+            Some(s) => usize::try_from(s).ok()?,
+            None => a.layout.element_size,
+        };
+        let count = usize::try_from(a.count).ok()?;
+        let needed = stride.checked_mul(count.checked_sub(1)?)?.checked_add(a.layout.last_size)?;
+        (bytes.len() >= needed).then_some(View { bytes, stride, count, layout: a.layout, normalized: a.normalized })
     }
 
     /// Records how an accessor's bufferView is used. A first vertex/index use without a `target`
@@ -481,7 +599,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
             Some(u) if u != usage => self.sink.error(
                 "BUFFER_VIEW_TARGET_OVERRIDE",
                 ptr,
-                format!("Override of previously set bufferView target or usage. Initial: '{u:?}', new: '{usage:?}'."),
+                format!("Override of previously set bufferView target or usage. Initial: '{}', new: '{}'.", u.name(), usage.name()),
             ),
             _ => {}
         }
@@ -515,7 +633,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
         match parsed {
             Uri::Invalid => {
                 self.sink
-                    .error("INVALID_URI", ptr, format!("Invalid URI '{u}'."));
+                    .error("INVALID_URI", ptr, uri::invalid_message(u));
                 None
             }
             Uri::Data { mime, bytes } => {
@@ -523,31 +641,28 @@ impl<'r, 'd> Ctx<'r, 'd> {
                     self.sink
                         .warn("DATA_URI_GLB", ptr, "Data URI is used in GLB container.");
                 }
+                // Khronos parses the URI first, so a bad payload is the only thing reported.
+                let Ok(decoded) = bytes else {
+                    self.sink.error("INVALID_URI", ptr, uri::invalid_message(u));
+                    return None;
+                };
                 // Images pass no list: Khronos checks their data URIs by content instead.
+                // A buffer with the wrong media type is reported and its data is not used.
                 if !mimes.is_empty() && !mimes.iter().any(|m| m.eq_ignore_ascii_case(mime)) {
                     self.sink.error(
                         mime_code,
                         ptr,
-                        format!("Invalid data URI media type '{mime}'."),
+                        format!("Data URI media type must be 'application/octet-stream' or 'application/gltf-buffer'. Found '{mime}' instead."),
                     );
+                    return None;
                 }
-                match bytes {
-                    Ok(b) => Some((b, true)),
-                    Err(()) => {
-                        self.sink.error(
-                            "INVALID_URI",
-                            ptr,
-                            "Invalid data URI: base64 payload is malformed.",
-                        );
-                        None
-                    }
-                }
+                Some((decoded, true))
             }
             Uri::Absolute => {
                 self.sink.warn(
                     "NON_RELATIVE_URI",
                     ptr,
-                    format!("Non-relative URI found: {u}."),
+                    format!("Non-relative URI found: '{u}'."),
                 );
                 None
             }
@@ -564,17 +679,19 @@ impl<'r, 'd> Ctx<'r, 'd> {
 
     // ---- asset and extension lists ---------------------------------------------------------
 
-    fn asset(&mut self) {
+    /// Returns false when validation cannot go on: like Khronos, nitpick only reads the rest
+    /// of a file whose asset object declares a version it understands (2.x).
+    fn asset(&mut self) -> bool {
         let root = self.root;
         let Some(a) = self.sink.field(root, "", "asset", Required) else {
-            return;
+            return false;
         };
         if !self.sink.props(
             a,
             "/asset",
             &["copyright", "generator", "version", "minVersion"],
         ) {
-            return;
+            return false;
         }
         self.sink.string(a, "/asset", "copyright", Optional);
         if let Some(g) = self.sink.string(a, "/asset", "generator", Optional) {
@@ -588,7 +705,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
                 None => self.sink.error(
                     "PATTERN_MISMATCH",
                     "/asset/version",
-                    format!("Value '{v}' does not match regexp pattern '^[0-9]+\\.[0-9]+$'."),
+                    format!("Value '{v}' does not match regexp pattern '^([0-9]+)\\.([0-9]+)$'."),
                 ),
                 Some((major, _)) if major != 2 => self.sink.error(
                     "UNKNOWN_ASSET_MAJOR_VERSION",
@@ -604,25 +721,31 @@ impl<'r, 'd> Ctx<'r, 'd> {
             }
         }
         if let Some(m) = self.sink.string(a, "/asset", "minVersion", Optional) {
+            self.info.min_version = Some(m.to_string());
             match (parse_version(m), version) {
                 (None, _) => self.sink.error(
                     "PATTERN_MISMATCH",
                     "/asset/minVersion",
-                    format!("Value '{m}' does not match regexp pattern '^[0-9]+\\.[0-9]+$'."),
+                    format!("Value '{m}' does not match regexp pattern '^([0-9]+)\\.([0-9]+)$'."),
                 ),
                 (Some(min), Some(v)) if min > v => self.sink.error(
                     "ASSET_MIN_VERSION_GREATER_THAN_VERSION",
                     "/asset/minVersion",
-                    format!("Asset minVersion '{m}' is greater than version."),
+                    format!("Asset minVersion '{m}' is greater than version '{}'.", self.info.version.as_deref().unwrap_or("")),
                 ),
                 _ => {}
             }
         }
+        matches!(version, Some((2, _)))
     }
 
     fn extension_lists(&mut self) {
         let root = self.root;
         let mut used: Vec<String> = Vec::new();
+        // Sets for the duplicate and "is it used" checks: with a linear search per name, a
+        // hostile file listing 50,000 names took seconds.
+        let mut used_set: std::collections::HashSet<&str> = Default::default();
+        let mut required_set: std::collections::HashSet<&str> = Default::default();
         if let Some(items) = self.sink.array(root, "", "extensionsUsed", Optional) {
             for (i, it) in items.iter().enumerate() {
                 let p = format!("/extensionsUsed/{i}");
@@ -630,11 +753,11 @@ impl<'r, 'd> Ctx<'r, 'd> {
                     self.sink.error(
                         "ARRAY_TYPE_MISMATCH",
                         p,
-                        "Type mismatch. Array element is not a 'string'.",
+                        format!("Type mismatch. Array element {} is not a 'string'.", dart_value(it)),
                     );
                     continue;
                 };
-                if used.iter().any(|u| u == s) {
+                if !used_set.insert(s) {
                     self.sink
                         .error("DUPLICATE_ELEMENTS", p, "Duplicate element.");
                     continue;
@@ -650,7 +773,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
                     self.sink.warn(
                         "INVALID_EXTENSION_NAME_FORMAT",
                         p.clone(),
-                        format!("Invalid extension name format '{s}'."),
+                        "Extension name has invalid format.",
                     );
                 }
                 if !ext::SUPPORTED.contains(&s) {
@@ -675,22 +798,25 @@ impl<'r, 'd> Ctx<'r, 'd> {
             for (i, it) in items.iter().enumerate() {
                 let p = format!("/extensionsRequired/{i}");
                 if let Some(s) = it.as_str()
-                    && required.iter().any(|r| r == s)
+                    && required_set.contains(s)
                 {
                     self.sink.error("DUPLICATE_ELEMENTS", p, "Duplicate element.");
                     continue;
                 }
                 match it.as_str() {
-                    Some(s) if !used.iter().any(|u| u == s) => self.sink.error(
+                    Some(s) if !used_set.contains(s) => self.sink.error(
                         "UNUSED_EXTENSION_REQUIRED",
                         p,
                         format!("Unused extension '{s}' cannot be required."),
                     ),
-                    Some(s) => required.push(s.to_string()),
+                    Some(s) => {
+                        required_set.insert(s);
+                        required.push(s.to_string());
+                    }
                     None => self.sink.error(
                         "ARRAY_TYPE_MISMATCH",
                         p,
-                        "Type mismatch. Array element is not a 'string'.",
+                        format!("Type mismatch. Array element {} is not a 'string'.", dart_value(it)),
                     ),
                 }
             }
@@ -708,7 +834,15 @@ impl<'r, 'd> Ctx<'r, 'd> {
         }
         self.quantized = used.iter().any(|u| u == "KHR_mesh_quantization");
         self.info.extensions_used = used.clone();
-        self.info.extensions_required = required;
+        // The report lists what the file declares, also names that drew an error above.
+        let mut declared: Vec<String> = Vec::new();
+        for s in root.get("extensionsRequired").and_then(Value::as_array).unwrap_or(&[]).iter().filter_map(Value::as_str) {
+            if !declared.iter().any(|d| d == s) {
+                declared.push(s.to_string());
+            }
+        }
+        self.info.extensions_required = declared;
+        self.ext_set = used.iter().cloned().collect();
         self.ext_used = used;
         self.root_extensions();
     }
@@ -739,14 +873,14 @@ impl<'r, 'd> Ctx<'r, 'd> {
                         let base = render(path);
                         for (name, ext) in exts {
                             let bad_type = ext.as_object().is_none();
-                            let undeclared = !self.ext_used.iter().any(|u| u == name);
+                            let undeclared = !self.ext_set.contains(name.as_ref());
                             if bad_type || undeclared {
                                 let ep = format!("{base}/extensions/{}", crate::report::esc(name));
                                 if bad_type {
                                     self.sink.error(
                                         "TYPE_MISMATCH",
                                         ep.clone(),
-                                        format!("Type mismatch. Extension value is {}, expected 'object'.", ext.type_name()),
+                                        format!("Type mismatch. Property value {} is not a 'object'.", dart_value(ext)),
                                     );
                                 }
                                 if undeclared {
@@ -799,11 +933,13 @@ impl<'r, 'd> Ctx<'r, 'd> {
             self.sink.string(b, &p, "name", Optional);
             let len = self
                 .sink
-                .uint_min(b, &p, "byteLength", Required, 1)
-                .map(|n| n as usize);
+                .uint_min(b, &p, "byteLength", Required, 1);
             self.buffer_len[i] = len;
+            // Where the bytes come from, for the report's resource list.
+            let mut storage: Option<(&'static str, Option<String>)> = None;
             let data: Option<Cow<'d, [u8]>> = match self.sink.string(b, &p, "uri", Optional) {
                 None if self.is_glb && i == 0 => {
+                    storage = Some(("glb", None));
                     match self.bin {
                         None => {
                             self.sink.error(
@@ -815,17 +951,17 @@ impl<'r, 'd> Ctx<'r, 'd> {
                         }
                         Some(bin) => {
                             if let Some(l) = len {
-                                if bin.len() < l {
+                                if (bin.len() as u64) < l {
                                     self.sink.error(
                                     "BUFFER_BYTE_LENGTH_MISMATCH",
                                     p.clone(),
                                     format!("Actual data byte length ({}) is less than the declared buffer byte length ({l}).", bin.len()),
                                 );
-                                } else if bin.len() > l + 3 {
+                                } else if bin.len() as u64 > l + 3 {
                                     self.sink.warn(
                                     "BUFFER_GLB_CHUNK_TOO_BIG",
                                     p.clone(),
-                                    format!("GLB-stored BIN chunk contains {} extra padding byte(s).", bin.len() - l),
+                                    format!("GLB-stored BIN chunk contains {} extra padding byte(s).", bin.len() as u64 - l.next_multiple_of(4)),
                                 );
                                 }
                             }
@@ -844,7 +980,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
                         "BUFFER_DATA_URI_MIME_TYPE_INVALID",
                     );
                     if let (Some((bytes, _)), Some(l)) = (&loaded, len)
-                        && bytes.len() < l
+                        && (bytes.len() as u64) < l
                     {
                         self.sink.error(
                             "BUFFER_BYTE_LENGTH_MISMATCH",
@@ -852,9 +988,26 @@ impl<'r, 'd> Ctx<'r, 'd> {
                             format!("Actual data byte length ({}) is less than the declared buffer byte length ({l}).", bytes.len()),
                         );
                     }
+                    storage = match &loaded {
+                        Some((_, true)) => Some(("data-uri", None)),
+                        Some((_, false)) => Some(("external", Some(u.to_string()))),
+                        // Not loaded: still an external reference unless the URI itself is bad.
+                        None if !u.starts_with("data:") && !matches!(uri::classify(u), Uri::Invalid) => Some(("external", Some(u.to_string()))),
+                        None => None,
+                    };
                     loaded.map(|(b, _)| Cow::Owned(b))
                 }
             };
+            // Like Khronos, a buffer without a usable byteLength is listed but not looked into.
+            let (storage, uri) = storage.filter(|_| len.is_some()).unzip();
+            self.info.resources.push(crate::report::Resource {
+                pointer: p.clone(),
+                mime_type: Some("application/gltf-buffer"),
+                storage,
+                uri: uri.flatten(),
+                byte_length: data.as_ref().filter(|_| len.is_some()).map(|d| d.len() as u64),
+                image: None,
+            });
             self.buffers[i] = data;
         }
     }
@@ -880,15 +1033,13 @@ impl<'r, 'd> Ctx<'r, 'd> {
             }
             self.sink.string(v, &p, "name", Optional);
             let buffer = self.idx(v, &p, "buffer", Buffers, Required);
-            let offset = self.sink.uint(v, &p, "byteOffset", Optional).unwrap_or(0) as usize;
+            let offset = self.sink.uint(v, &p, "byteOffset", Optional).unwrap_or(0);
             let length = self
                 .sink
-                .uint_min(v, &p, "byteLength", Required, 1)
-                .map(|n| n as usize);
+                .uint_min(v, &p, "byteLength", Required, 1);
             let stride = self
                 .sink
-                .uint(v, &p, "byteStride", Optional)
-                .map(|n| n as usize);
+                .uint(v, &p, "byteStride", Optional);
             if let Some(s) = stride {
                 if !(4..=252).contains(&s) {
                     self.sink.error(
@@ -916,7 +1067,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
                 continue;
             };
             if let Some(bl) = self.buffer_len[buffer]
-                && offset as u64 + length as u64 > bl as u64
+                && offset.saturating_add(length) > bl
             {
                 let at = if offset >= bl {
                     "byteOffset"
@@ -985,14 +1136,13 @@ impl<'r, 'd> Ctx<'r, 'd> {
                     "Dependency failed. 'bufferView' must be defined.",
                 );
             }
-            let off = off.unwrap_or(0) as usize;
+            let off = off.unwrap_or(0);
             let ct = self
                 .sink
                 .uint_in(a, &p, "componentType", Required, &COMPONENT_TYPES);
             let count = self
                 .sink
-                .uint_min(a, &p, "count", Required, 1)
-                .map(|n| n as usize);
+                .uint_min(a, &p, "count", Required, 1);
             let ty = self.sink.str_in(a, &p, "type", Required, &TYPES);
             let normalized = self.sink.boolean(a, &p, "normalized").unwrap_or(false);
             if normalized && matches!(ct, Some(FLOAT | UNSIGNED_INT)) {
@@ -1030,8 +1180,9 @@ impl<'r, 'd> Ctx<'r, 'd> {
             }
             let mut in_bounds = false;
             if let Some(view) = bv.and_then(|b| self.views[b].as_ref()) {
-                let cs = component_size(ct);
-                let stride = view.stride.unwrap_or(layout.element_size);
+                let cs = component_size(ct) as u64;
+                let element_size = layout.element_size as u64;
+                let stride = view.stride.unwrap_or(element_size);
                 let aligned = off.is_multiple_of(cs);
                 if !aligned {
                     self.sink.error(
@@ -1048,7 +1199,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
                         format!("Accessor's total byteOffset {} isn't a multiple of componentType length {cs}.", view.offset + off),
                     );
                 }
-                if stride < layout.element_size {
+                if stride < element_size {
                     self.sink.error(
                         "ACCESSOR_SMALL_BYTESTRIDE",
                         p.clone(),
@@ -1056,11 +1207,11 @@ impl<'r, 'd> Ctx<'r, 'd> {
                     );
                 }
                 // Checked maths: a hostile file can declare counts and strides near 2^53.
-                let needed = (stride as u64)
-                    .checked_mul(count as u64 - 1)
-                    .and_then(|x| x.checked_add(off as u64 + layout.last_size as u64))
+                let needed = stride
+                    .checked_mul(count - 1)
+                    .and_then(|x| x.checked_add(off + layout.last_size as u64))
                     .unwrap_or(u64::MAX);
-                if needed > view.length as u64 {
+                if needed > view.length {
                     let at = if off > view.length {
                         join(&p, "byteOffset")
                     } else {
@@ -1069,10 +1220,10 @@ impl<'r, 'd> Ctx<'r, 'd> {
                     self.sink.error(
                         "ACCESSOR_TOO_LONG",
                         at,
-                        format!("Accessor (offset: {off}, length: {needed}) does not fit referenced bufferView length {}.", view.length),
+                        format!("Accessor (offset: {off}, length: {}) does not fit referenced bufferView [{}] length {}.", needed.saturating_sub(off), bv.unwrap_or(0), view.length),
                     );
                 } else {
-                    in_bounds = aligned && stride >= layout.element_size;
+                    in_bounds = aligned && stride >= element_size;
                 }
             }
             self.accessors[i] = Some(Accessor {
@@ -1092,12 +1243,12 @@ impl<'r, 'd> Ctx<'r, 'd> {
         }
     }
 
-    fn sparse(&mut self, s: &Value, sp: &str, count: usize) {
+    fn sparse(&mut self, s: &Value, sp: &str, count: u64) {
         if !self.sink.props(s, sp, &["count", "indices", "values"]) {
             return;
         }
         if let Some(n) = self.sink.uint_min(s, sp, "count", Required, 1)
-            && n as usize > count
+            && n > count
         {
             self.sink.error("ACCESSOR_SPARSE_COUNT_OUT_OF_RANGE", join(sp, "count"), format!("Sparse accessor overrides more elements ({n}) than the base accessor contains ({count})."));
         }
@@ -1183,11 +1334,14 @@ impl<'r, 'd> Ctx<'r, 'd> {
         let Some((lo, hi, below, above, bad_floats)) = stats else {
             return;
         };
-        for (idx, x) in bad_floats {
+        // No point formatting more messages than the sink can still take (plus one, which
+        // marks the report truncated).
+        let room = self.sink.room("ACCESSOR_INVALID_FLOAT");
+        for (idx, x) in bad_floats.into_iter().take(room.saturating_add(1)) {
             self.sink.error(
                 "ACCESSOR_INVALID_FLOAT",
                 p,
-                format!("Accessor element at index {idx} is {x}."),
+                format!("Accessor element at index {idx} is {}.", crate::report::num(x)),
             );
         }
         for (key, declared, actual, outside) in
@@ -1205,14 +1359,18 @@ impl<'r, 'd> Ctx<'r, 'd> {
                 } else {
                     ("ACCESSOR_MAX_MISMATCH", "ACCESSOR_ELEMENT_OUT_OF_MAX_BOUND")
                 };
-                self.sink.error(mismatch, cp.clone(), format!("Declared {key} value for this component ({d}) does not match actual {key} ({x})."));
+                // Float accessors print as Dart doubles (`1.0`), integer ones as integers.
+                let show = |v: f64| if a.ct == FLOAT { vertex::dart(v) } else { format!("{v}") };
+                let (long, side) = if key == "min" { ("minimum", "less") } else { ("maximum", "greater") };
+                self.sink.error(mismatch, cp.clone(), format!("Declared {long} value for this component ({}) does not match actual {long} ({}).", show(d), show(x)));
                 if outside[c] > 0 {
                     self.sink.error(
                         out_of_bound,
                         cp,
                         format!(
-                            "Accessor contains {} element(s) outside the declared {key} value {d}.",
-                            outside[c]
+                            "Accessor contains {} element(s) {side} than declared {long} value {}.",
+                            outside[c],
+                            show(d)
                         ),
                     );
                 }
@@ -1263,6 +1421,9 @@ impl<'r, 'd> Ctx<'r, 'd> {
                 continue;
             }
             self.sink.string(im, &p, "name", Optional);
+            // Listed in the report whatever happens below; filled in as more is known.
+            let ri = self.info.resources.len();
+            self.info.resources.push(crate::report::Resource { pointer: p.clone(), ..Default::default() });
             let uri = self.sink.string(im, &p, "uri", Optional);
             let bv = self.idx(im, &p, "bufferView", BufferViews, Optional);
             if let Some(b) = bv {
@@ -1275,7 +1436,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
                 self.sink.error(
                     "IMAGE_BUFFER_VIEW_WITH_BYTESTRIDE",
                     join(&p, "bufferView"),
-                    "bufferView.byteStride must not be defined for buffer views used by images.",
+                    "bufferView.byteStride must not be defined for buffer views containing image data.",
                 );
             }
             let mime = self.sink.string(im, &p, "mimeType", Optional);
@@ -1287,7 +1448,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
                 self.sink.error(
                     "VALUE_NOT_IN_LIST",
                     join(&p, "mimeType"),
-                    format!("Invalid value '{m}'. Valid values are {mimes:?}."),
+                    format!("Invalid value '{m}'. Valid values are {}.", crate::report::one_of(&mimes, true)),
                 );
             }
             if uri.is_some() == im.get("bufferView").is_some() {
@@ -1304,8 +1465,9 @@ impl<'r, 'd> Ctx<'r, 'd> {
                     "Dependency failed. 'mimeType' must be defined.",
                 );
             }
-            // Like Khronos, an image with extensions is left to them and not fetched.
-            let has_ext = im.get("extensions").and_then(Value::as_object).is_some_and(|e| !e.is_empty());
+            // Khronos leaves an image to its extensions instead of fetching it, but only to
+            // extensions it reads on image objects, and none of the supported ones is valid there.
+            let has_ext = false;
             // Only the header bytes matter, so a GLB-stored image is read in place, never copied.
             let (decoded, mime_ptr) = if has_ext {
                 continue;
@@ -1315,6 +1477,11 @@ impl<'r, 'd> Ctx<'r, 'd> {
                     Uri::Data { mime: m, .. } => Some(m.to_ascii_lowercase()),
                     _ => None,
                 };
+                let external = !u.starts_with("data:") && !matches!(uri::classify(u), Uri::Invalid);
+                if external {
+                    self.info.resources[ri].storage = Some("external");
+                    self.info.resources[ri].uri = Some(u.to_string());
+                }
                 let Some((bytes, _)) = self.load_uri(u, &up, resolver, &[], "") else { continue };
                 if let Some(d) = declared
                     && image::detect(&bytes) != Some(d.as_str())
@@ -1326,12 +1493,13 @@ impl<'r, 'd> Ctx<'r, 'd> {
                     );
                     continue;
                 }
+                if !external {
+                    self.info.resources[ri].storage = Some("data-uri");
+                }
                 (image::decode(&bytes), up)
             } else if let Some(b) = bv {
-                let slice = self.views[b].as_ref().and_then(|v| {
-                    let buf = self.buffers.get(v.buffer)?.as_deref()?;
-                    buf.get(v.offset..v.offset.checked_add(v.length)?)
-                });
+                self.info.resources[ri].storage = Some("buffer-view");
+                let slice = self.views[b].as_ref().and_then(|v| self.view_slice(v, 0));
                 let Some(slice) = slice else { continue };
                 (image::decode(slice), join(&p, "bufferView"))
             } else {
@@ -1348,6 +1516,15 @@ impl<'r, 'd> Ctx<'r, 'd> {
                     self.sink.error("IMAGE_DATA_INVALID", p.clone(), format!("Image data is invalid. {why}"));
                 }
                 Ok(h) => {
+                    self.info.resources[ri].mime_type = Some(h.mime);
+                    self.info.resources[ri].image = Some(crate::report::ImageFacts {
+                        width: h.width,
+                        height: h.height,
+                        format: h.format,
+                        primaries: h.primaries,
+                        transfer: h.transfer,
+                        bits: h.bits,
+                    });
                     if self.image_mime[ii].is_none() && mime.is_none() {
                         self.image_mime[ii] = Some(h.mime);
                     }
@@ -1418,7 +1595,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
                     self.sink.error(
                         "VALUE_NOT_IN_RANGE",
                         format!("{ptr}/{key}/{i}"),
-                        format!("Value {x} is out of range."),
+                        format!("Value {} is out of range.", crate::report::num(x)),
                     );
                 }
             }
@@ -1521,7 +1698,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
                     self.sink.error(
                         "ARRAY_TYPE_MISMATCH",
                         join(&p, "primitives"),
-                        format!("Type mismatch. Array element {} is not a 'object'.", v.type_name()),
+                        format!("Type mismatch. Array element {} is not a 'object'.", crate::validate::dart_value(v)),
                     );
                     bad = true;
                 }
@@ -1531,6 +1708,8 @@ impl<'r, 'd> Ctx<'r, 'd> {
             }
             let mut first_targets = None;
             for (pi, prim) in prims.iter().enumerate() {
+                // Every primitive object is a draw call in the report, valid or not.
+                self.info.draw_call_count += prim.as_object().is_some() as usize;
                 let pp = join_idx(&join(&p, "primitives"), pi);
                 let targets = valid_targets(prim).map_or(0, <[_]>::len);
                 match first_targets {
@@ -1588,7 +1767,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
             self.sink.error(
                 "TYPE_MISMATCH",
                 ap,
-                "Type mismatch. Property value is not an 'object'.",
+                format!("Type mismatch. Property value {} is not a 'object'.", dart_value(attrs)),
             );
             // Khronos still type-checks `targets` on its own.
             self.sink.array(prim, pp, "targets", Optional);
@@ -1598,17 +1777,17 @@ impl<'r, 'd> Ctx<'r, 'd> {
             self.sink
                 .error("EMPTY_ENTITY", ap.clone(), "Entity cannot be empty.");
         }
-        let mut vertex_count: Option<usize> = None;
+        let mut vertex_count: Option<u64> = None;
         let (mut has_position, mut has_normal, mut has_tangent) = (false, false, false);
         let (mut uv_sets, mut joint_sets, mut weight_sets) = (Vec::new(), Vec::new(), Vec::new());
-        let mut base_counts: Vec<(&str, usize)> = Vec::new();
+        let mut base_counts: Vec<(&str, u64)> = Vec::new();
         for (name, val) in members {
             let p = format!("{ap}/{}", crate::report::esc(name));
             let Some(n) = val.as_uint() else {
                 self.sink.error(
                     "TYPE_MISMATCH",
                     p,
-                    "Type mismatch. Property value is not an 'integer'.",
+                    format!("Type mismatch. Property value {} is not a 'integer'.", dart_value(val)),
                 );
                 continue;
             };
@@ -1655,8 +1834,13 @@ impl<'r, 'd> Ctx<'r, 'd> {
                     "MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_INVALID_FORMAT",
                     p.clone(),
                     format!(
-                        "Invalid accessor format '{}' for this attribute semantic.",
-                        describe(&a)
+                        "Invalid accessor format '{}' for this attribute semantic. Must be one of {}.",
+                        describe(&a),
+                        ATTRIBUTE_FORMATS
+                            .iter()
+                            .find(|(name, ..)| *name == sem.0)
+                            .map(|&(_, base, quantized)| if self.quantized { format_list(&[base, quantized]) } else { format_list(&[base]) })
+                            .unwrap_or_default()
                     ),
                 );
             } else {
@@ -1675,7 +1859,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
                 self.sink.error(
                     "MESH_PRIMITIVE_POSITION_ACCESSOR_WITHOUT_BOUNDS",
                     p.clone(),
-                    "accessor.min and accessor.max must be defined for POSITION attribute.",
+                    "accessor.min and accessor.max must be defined for POSITION attribute accessor.",
                 );
             }
             if !a.byte_offset.is_multiple_of(4)
@@ -1737,7 +1921,14 @@ impl<'r, 'd> Ctx<'r, 'd> {
         set_count("COLOR");
         let joints_n = set_count("JOINTS");
         let weights_n = set_count("WEIGHTS");
-        set_count("TEXCOORD");
+        let uvs_n = set_count("TEXCOORD");
+        // Khronos counts the attributes whose accessor exists.
+        let resolved = members.iter().filter(|(_, v)| v.as_uint().is_some_and(|n| n < self.len[Accessors as usize] as u64)).count();
+        self.info.max_attributes = self.info.max_attributes.max(resolved);
+        self.info.max_uvs = self.info.max_uvs.max(uvs_n);
+        if joints_n == weights_n {
+            self.info.max_influences = self.info.max_influences.max(joints_n * 4);
+        }
         if joints_n != weights_n {
             self.sink.error(
                 "MESH_PRIMITIVE_JOINTS_WEIGHTS_MISMATCH",
@@ -1757,12 +1948,12 @@ impl<'r, 'd> Ctx<'r, 'd> {
             .unwrap_or((false, false));
         if material.is_some() && needs_tangent && !(has_normal && has_tangent) {
             if can_provide {
-                self.sink.warn("MESH_PRIMITIVE_GENERATED_TANGENT_SPACE", join(pp, "material"), "Material requires a tangent space but the mesh primitive does not provide it. Material contains a normal texture, so tangents need to be generated.");
+                self.sink.warn("MESH_PRIMITIVE_GENERATED_TANGENT_SPACE", join(pp, "material"), "Material requires a tangent space but the mesh primitive does not provide it. Runtime-generated tangent space may be non-portable across implementations.");
             } else {
                 self.sink.error(
                     "MESH_PRIMITIVE_NO_TANGENT_SPACE",
                     join(pp, "material"),
-                    "Material requires a tangent space but the mesh primitive does not provide it.",
+                    "Material requires a tangent space but the mesh primitive does not provide it and the material does not contain a normal map to generate it.",
                 );
             }
         }
@@ -1770,7 +1961,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
             self.sink.info(
                 "UNUSED_MESH_TANGENT",
                 join(&ap, "TANGENT"),
-                "Unused TANGENT attribute.",
+                "Tangents are not used because the material has no normal texture.",
             );
         }
         if let Some(mi) = material {
@@ -1815,14 +2006,13 @@ impl<'r, 'd> Ctx<'r, 'd> {
                 self.sink.warn(
                     "MESH_PRIMITIVE_INCOMPATIBLE_MODE",
                     pp,
-                    format!("Number of vertices or indices ({n}) is not compatible with used drawing mode ({mode})."),
+                    format!("Number of vertices or indices ({n}) is not compatible with used drawing mode ('{}').", ["POINTS", "LINES", "LINE_LOOP", "LINE_STRIP", "TRIANGLES", "TRIANGLE_STRIP", "TRIANGLE_FAN"].get(us(mode)).copied().unwrap_or("?")),
                 );
             }
-            self.info.draw_call_count += 1;
-            self.info.total_vertex_count += vertex_count.unwrap_or(0) as u64;
+            self.info.total_vertex_count += vertex_count.unwrap_or(0);
             self.info.total_triangle_count += match mode {
-                4 => n as u64 / 3,
-                5 | 6 => n.saturating_sub(2) as u64,
+                4 => n / 3,
+                5 | 6 => n.saturating_sub(2),
                 _ => 0,
             };
         }
@@ -1836,7 +2026,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
                     None => self.sink.error(
                         "ARRAY_TYPE_MISMATCH",
                         join(pp, "targets"),
-                        format!("Type mismatch. Array element {} is not a 'object'.", tv.type_name()),
+                        format!("Type mismatch. Array element {} is not a 'object'.", crate::validate::dart_value(tv)),
                     ),
                     Some([]) => self.sink.error("EMPTY_ENTITY", join_idx(&join(pp, "targets"), t), "Entity cannot be empty."),
                     Some(_) => continue,
@@ -1870,7 +2060,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
                         self.sink.error(
                             "TYPE_MISMATCH",
                             kp,
-                            "Type mismatch. Property value is not an 'integer'.",
+                            format!("Type mismatch. Property value {} is not a 'integer'.", dart_value(val)),
                         );
                         continue;
                     };
@@ -1884,14 +2074,14 @@ impl<'r, 'd> Ctx<'r, 'd> {
                         self.sink.error(
                             "MESH_PRIMITIVE_POSITION_ACCESSOR_WITHOUT_BOUNDS",
                             kp.clone(),
-                            "accessor.min and accessor.max must be defined for POSITION attribute.",
+                            "accessor.min and accessor.max must be defined for POSITION attribute accessor.",
                         );
                     }
                     match base_counts.iter().find(|(n, _)| *n == k.as_ref()) {
                         None => self.sink.error(
                             "MESH_PRIMITIVE_MORPH_TARGET_NO_BASE_ACCESSOR",
                             kp.clone(),
-                            "No base accessor for this attribute semantic.",
+                            "The mesh primitive does not define this attribute semantic.",
                         ),
                         Some((_, c)) if *c != a.count => self.sink.error(
                             "MESH_PRIMITIVE_MORPH_TARGET_INVALID_ATTRIBUTE_COUNT",
@@ -1950,9 +2140,9 @@ impl<'r, 'd> Ctx<'r, 'd> {
         &mut self,
         ii: usize,
         ip: &str,
-        vertex_count: Option<usize>,
+        vertex_count: Option<u64>,
         mode: u64,
-    ) -> Option<usize> {
+    ) -> Option<u64> {
         let a = self.accessor(ii)?;
         if !(a.ty == "SCALAR"
             && !a.normalized
@@ -1961,7 +2151,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
             self.sink.error(
                 "MESH_PRIMITIVE_INDICES_ACCESSOR_INVALID_FORMAT",
                 ip,
-                format!("Invalid indices accessor format '{}'. Must be one of ('SCALAR, UNSIGNED_BYTE', 'SCALAR, UNSIGNED_SHORT', 'SCALAR, UNSIGNED_INT').", describe(&a)),
+                format!("Invalid indices accessor format '{}'. Must be one of ('{{SCALAR, UNSIGNED_BYTE}}', '{{SCALAR, UNSIGNED_SHORT}}', '{{SCALAR, UNSIGNED_INT}}').", describe(&a)),
             );
             return Some(a.count);
         }
@@ -1992,7 +2182,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
             }
         };
         let Some(stats) = stats else { return Some(a.count) };
-        let clean = stats.restarts == 0 && vertex_count.is_none_or(|vc| stats.max < vc as u64);
+        let clean = stats.restarts == 0 && vertex_count.is_none_or(|vc| stats.max < vc);
         if clean {
             if mode == 4 && stats.degenerate > 0 {
                 self.sink.info(
@@ -2005,17 +2195,16 @@ impl<'r, 'd> Ctx<'r, 'd> {
         }
         // Slow path, one issue per offending element, like the Khronos validator.
         let found = self.view(ii).map(|v| {
-            let mut issues: Vec<(&'static str, String)> = Vec::new();
+            // (out of range?, element, value): turned into messages only if they will be kept.
+            let mut issues: Vec<(bool, usize, u64)> = Vec::new();
             let mut degenerate = 0usize;
             for e in 0..v.count {
                 let x = v.raw(e, 0) as u64;
-                if let Some(vc) = vertex_count
-                    && x >= vc as u64
-                {
-                    issues.push(("ACCESSOR_INDEX_OOB", format!("Indices accessor element at index {e} has value {x} that is greater than the maximum vertex index available ({}).", vc as i64 - 1)));
+                if vertex_count.is_some_and(|vc| x >= vc) {
+                    issues.push((true, e, x));
                 }
                 if x == restart {
-                    issues.push(("ACCESSOR_INDEX_PRIMITIVE_RESTART", format!("Indices accessor contains primitive restart value ({x}) at index {e}.")));
+                    issues.push((false, e, x));
                 }
             }
             if mode == 4 {
@@ -2029,8 +2218,12 @@ impl<'r, 'd> Ctx<'r, 'd> {
             (issues, degenerate, v.count / 3)
         });
         if let Some((issues, degenerate, total)) = found {
-            for (code, msg) in issues {
-                self.sink.error(code, ip, msg);
+            for (oob, e, x) in issues {
+                if oob {
+                    self.sink.lazy(crate::report::Severity::Error, "ACCESSOR_INDEX_OOB", || (ip.to_string(), format!("Indices accessor element at index {e} has value {x} that is greater than the maximum vertex index available ({}).", vertex_count.unwrap_or(0) as i64 - 1)));
+                } else {
+                    self.sink.lazy(crate::report::Severity::Error, "ACCESSOR_INDEX_PRIMITIVE_RESTART", || (ip.to_string(), format!("Indices accessor contains primitive restart value ({x}) at index {e}.")));
+                }
             }
             if degenerate > 0 {
                 self.sink.info(
@@ -2057,7 +2250,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
             self.sink.string(c, &p, "name", Optional);
             let Some(ty) =
                 self.sink
-                    .str_in(c, &p, "type", Required, &["perspective", "orthographic"])
+                    .str_in(c, &p, "type", Required, &["orthographic", "perspective"])
             else {
                 continue;
             };
@@ -2070,7 +2263,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
                 self.sink.error(
                     "ONE_OF_MISMATCH",
                     p.clone(),
-                    format!("Camera of type '{ty}' must not define '{other}'."),
+                    "Exactly one of ('orthographic', 'perspective') properties must be defined.",
                 );
             }
             let Some(cam) = self.sink.field(c, &p, ty, Required) else {
@@ -2096,7 +2289,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
                         self.sink.error(
                             "VALUE_NOT_IN_RANGE",
                             format!("{cp}/{key}"),
-                            format!("Value {x} is out of range."),
+                            format!("Value {} is out of range.", crate::report::num(x)),
                         );
                     }
                 }
@@ -2221,7 +2414,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
                     self.sink.error(
                         "ROTATION_NON_UNIT",
                         join(&p, "rotation"),
-                        format!("Rotation quaternion must be normalized (length {len:.6})."),
+                        "Rotation quaternion must be normalized.",
                     );
                 }
             }
@@ -2279,6 +2472,101 @@ impl<'r, 'd> Ctx<'r, 'd> {
             self.children[i] = children;
         }
         self.node_loops();
+        (self.node_roots, self.node_cyclic) = self.compute_roots();
+        self.parent_kids = vec![Vec::new(); self.parents.len()];
+        for (c, p) in self.parents.iter().enumerate() {
+            if let Some(p) = *p {
+                self.parent_kids[p].push(c);
+            }
+        }
+    }
+
+    /// For every node, where `n` steps along the parent links end (n = number of nodes): the
+    /// tree's root, or for a node on or leading into a loop, some node of that loop. One pass,
+    /// O(n) in total; asking each joint of each skin separately was O(joints x depth).
+    fn compute_roots(&self) -> (Vec<usize>, Vec<bool>) {
+        const NEW: u8 = 0;
+        const TREE: u8 = 1;
+        const LOOP: u8 = 2;
+        const PATH: u8 = 3;
+        let n = self.parents.len();
+        let mut kind = vec![NEW; n];
+        let mut root = vec![0usize; n];
+        // For nodes that end in a loop: steps to reach it, and where they enter it.
+        let mut tail = vec![0usize; n];
+        let mut entry = vec![0usize; n];
+        // For nodes on a loop: which loop, and their position in it.
+        let mut loop_of = vec![0usize; n];
+        let mut loop_pos = vec![0usize; n];
+        let mut loops: Vec<Vec<usize>> = Vec::new();
+        let mut on_path = vec![0usize; n];
+        let mut path: Vec<usize> = Vec::new();
+        for start in 0..n {
+            if kind[start] != NEW {
+                continue;
+            }
+            path.clear();
+            let mut cur = start;
+            loop {
+                match kind[cur] {
+                    NEW => {
+                        kind[cur] = PATH;
+                        on_path[cur] = path.len();
+                        path.push(cur);
+                        match self.parents[cur] {
+                            Some(p) => cur = p,
+                            None => {
+                                for &x in &path {
+                                    kind[x] = TREE;
+                                    root[x] = cur;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    TREE => {
+                        for &x in &path {
+                            kind[x] = TREE;
+                            root[x] = root[cur];
+                        }
+                        break;
+                    }
+                    LOOP => {
+                        for (d, &x) in path.iter().rev().enumerate() {
+                            kind[x] = LOOP;
+                            tail[x] = tail[cur] + d + 1;
+                            entry[x] = entry[cur];
+                        }
+                        break;
+                    }
+                    _ => {
+                        // Met this walk's own path: path[at..] is a new loop.
+                        let at = on_path[cur];
+                        for (i, &x) in path[at..].iter().enumerate() {
+                            kind[x] = LOOP;
+                            tail[x] = 0;
+                            entry[x] = x;
+                            loop_of[x] = loops.len();
+                            loop_pos[x] = i;
+                        }
+                        for (d, &x) in path[..at].iter().rev().enumerate() {
+                            kind[x] = LOOP;
+                            tail[x] = d + 1;
+                            entry[x] = cur;
+                        }
+                        loops.push(path[at..].to_vec());
+                        break;
+                    }
+                }
+            }
+        }
+        for x in 0..n {
+            if kind[x] == LOOP {
+                let l = &loops[loop_of[entry[x]]];
+                root[x] = l[(loop_pos[entry[x]] + (n - tail[x])) % l.len()];
+            }
+        }
+        (root, kind.iter().map(|&k| k == LOOP).collect())
     }
 
     /// Every node has at most one parent, so the parent links form a "functional graph" and a
@@ -2343,7 +2631,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
             let resolves = |k: &str, c: Coll| {
                 nd.get(k)
                     .and_then(Value::as_uint)
-                    .is_some_and(|n| (n as usize) < self.len[c as usize])
+                    .is_some_and(|n| us(n) < self.len[c as usize])
             };
             // Like Khronos: a non-empty `children` array counts, even if no child resolves.
             let has_children = nd.get("children").and_then(Value::as_array).is_some_and(|c| !c.is_empty());
@@ -2359,20 +2647,26 @@ impl<'r, 'd> Ctx<'r, 'd> {
         }
     }
 
-    fn is_ancestor_or_self(&self, anc: usize, mut n: usize) -> bool {
-        for _ in 0..=self.parents.len() {
-            if n == anc {
-                return true;
-            }
-            match self.parents[n] {
-                Some(p) => n = p,
-                None => return false,
+    /// True if every node in `nodes` has `anc` on its parent chain (or is `anc`). One walk
+    /// down from `anc` instead of one walk up per node.
+    fn all_under(&self, anc: usize, nodes: &[usize]) -> bool {
+        let mut under = vec![false; self.parents.len()];
+        let mut stack = vec![anc];
+        while let Some(x) = stack.pop() {
+            if !std::mem::replace(&mut under[x], true) {
+                stack.extend(&self.parent_kids[x]);
             }
         }
-        false
+        nodes.iter().all(|&j| under[j])
     }
 
-    fn root_of(&self, mut n: usize) -> usize {
+    fn root_of(&self, n: usize) -> usize {
+        self.node_roots[n]
+    }
+
+    /// The definition `compute_roots` must agree with: n steps up the parent links.
+    #[cfg(test)]
+    fn root_of_slow(&self, mut n: usize) -> usize {
         for _ in 0..self.parents.len() {
             match self.parents[n] {
                 Some(p) => n = p,
@@ -2398,7 +2692,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
             let was_used = s
                 .get("skeleton")
                 .and_then(Value::as_uint)
-                .and_then(|n| self.used[Nodes as usize].get(n as usize).copied());
+                .and_then(|n| self.used[Nodes as usize].get(us(n)).copied());
             let skeleton = self.idx(s, &p, "skeleton", Nodes, Optional);
             if let (Some(sk), Some(false)) = (skeleton, was_used) {
                 self.used[Nodes as usize][sk] = false;
@@ -2409,26 +2703,26 @@ impl<'r, 'd> Ctx<'r, 'd> {
                 let ip = join(&p, "inverseBindMatrices");
                 self.use_view(ai, Usage::Other, &ip);
                 if self.strided(ai) {
-                    self.sink.error("SKIN_IBM_ACCESSOR_WITH_BYTESTRIDE", ip.clone(), "bufferView.byteStride must not be defined for an accessor used as inverseBindMatrices.");
+                    self.sink.error("SKIN_IBM_ACCESSOR_WITH_BYTESTRIDE", ip.clone(), "bufferView.byteStride must not be defined for buffer views used by inverse bind matrices accessors.");
                 }
                 if !(a.ty == "MAT4" && a.ct == FLOAT && !a.normalized) {
                     self.sink.error(
                         "SKIN_IBM_INVALID_FORMAT",
                         ip.clone(),
                         format!(
-                            "Invalid IBM accessor format '{}'. Must be one of ('MAT4, FLOAT').",
+                            "Invalid IBM accessor format '{}'. Must be one of ('{{MAT4, FLOAT}}').",
                             describe(&a)
                         ),
                     );
                 } else {
                     self.elem_checks.push(ElemCheck { acc: ai, kind: Check::Ibm, ptr: ip.clone() });
                 }
-                if a.count < joints.len() {
+                if a.count < joints.len() as u64 {
                     self.sink.error(
                         "INVALID_IBM_ACCESSOR_COUNT",
                         ip,
                         format!(
-                            "Accessor of count {} expected. Found {}.",
+                            "IBM accessor must have at least {} elements. Found {}.",
                             joints.len(),
                             a.count
                         ),
@@ -2450,7 +2744,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
                 }
             }
             if let Some(sk) = skeleton
-                && !joints.iter().all(|&j| self.is_ancestor_or_self(sk, j))
+                && !self.all_under(sk, &joints)
             {
                 self.sink.error(
                     "SKIN_SKELETON_INVALID",
@@ -2520,9 +2814,9 @@ impl<'r, 'd> Ctx<'r, 'd> {
                     leaked.push(ci);
                 }
                 let si = match self.sink.uint(ch, &cp, "sampler", Required) {
-                    Some(s) if (s as usize) < parsed.len() => {
-                        sampler_used[s as usize] = true;
-                        Some(s as usize)
+                    Some(s) if us(s) < parsed.len() => {
+                        sampler_used[us(s)] = true;
+                        Some(us(s))
                     }
                     Some(s) => {
                         self.sink.error(
@@ -2644,39 +2938,43 @@ impl<'r, 'd> Ctx<'r, 'd> {
                 self.use_view(a, Usage::Other, &format!("{sp}/{key}"));
             }
             if acc.is_some_and(|a| self.strided(a)) {
-                self.sink.error("ANIMATION_SAMPLER_ACCESSOR_WITH_BYTESTRIDE", format!("{sp}/{key}"), "bufferView.byteStride must not be defined for an accessor used by an animation sampler.");
+                self.sink.error("ANIMATION_SAMPLER_ACCESSOR_WITH_BYTESTRIDE", format!("{sp}/{key}"), "bufferView.byteStride must not be defined for buffer views used by animation sampler accessors.");
             }
         }
         if let Some(a) = input.and_then(|i| self.accessor(i)) {
             let ip = join(sp, "input");
             if !(a.ty == "SCALAR" && a.ct == FLOAT && !a.normalized) {
-                self.sink.error("ANIMATION_SAMPLER_INPUT_ACCESSOR_INVALID_FORMAT", ip, format!("Invalid Animation sampler input accessor format '{}'. Must be one of ('SCALAR, FLOAT').", describe(&a)));
+                self.sink.error("ANIMATION_SAMPLER_INPUT_ACCESSOR_INVALID_FORMAT", ip, format!("Invalid Animation sampler input accessor format '{}'. Must be one of ('{{SCALAR, FLOAT}}').", describe(&a)));
             } else {
                 if a.min.is_none() || a.max.is_none() {
                     self.sink.error("ANIMATION_SAMPLER_INPUT_ACCESSOR_WITHOUT_BOUNDS", ip.clone(), "accessor.min and accessor.max must be defined for animation input accessor.");
                 }
                 if interp == "CUBICSPLINE" && a.count < 2 {
-                    self.sink.error("ANIMATION_SAMPLER_INPUT_ACCESSOR_TOO_FEW_ELEMENTS", ip.clone(), "Animation sampler with CUBICSPLINE interpolation needs at least 2 keyframes.");
+                    self.sink.error("ANIMATION_SAMPLER_INPUT_ACCESSOR_TOO_FEW_ELEMENTS", ip.clone(), format!("Animation sampler output accessor with 'CUBICSPLINE' interpolation must have at least 2 elements. Got {}.", a.count));
                 }
                 let ii = input.unwrap();
                 // One issue per element, at the sampler's input, like the Khronos validator.
-                let mut issues: Vec<(&'static str, String)> = Vec::new();
+                // (element, time, previous time if the fault is "not increasing").
+                let mut issues: Vec<(usize, f64, Option<f64>)> = Vec::new();
                 if let Some(v) = self.view(ii) {
                     let mut last = 0.0;
                     for e in 0..v.count {
                         let t = v.raw(e, 0);
                         if t < 0.0 {
-                            issues.push(("ACCESSOR_ANIMATION_INPUT_NEGATIVE", format!("Animation input accessor element at index {e} is negative: {t}.")));
+                            issues.push((e, t, None));
                         } else {
                             if e != 0 && t <= last {
-                                issues.push(("ACCESSOR_ANIMATION_INPUT_NON_INCREASING", format!("Animation input accessor element at index {e} is less than or equal to previous: {t} <= {last}.")));
+                                issues.push((e, t, Some(last)));
                             }
                             last = t;
                         }
                     }
                 }
-                for (code, msg) in issues {
-                    self.sink.error(code, ip.clone(), msg);
+                for (e, t, last) in issues {
+                    match last {
+                        None => self.sink.lazy(crate::report::Severity::Error, "ACCESSOR_ANIMATION_INPUT_NEGATIVE", || (ip.clone(), format!("Animation input accessor element at index {e} is negative: {}.", vertex::dart(t)))),
+                        Some(last) => self.sink.lazy(crate::report::Severity::Error, "ACCESSOR_ANIMATION_INPUT_NON_INCREASING", || (ip.clone(), format!("Animation input accessor element at index {e} is less than or equal to previous: {} <= {}.", vertex::dart(t), vertex::dart(last)))),
+                    }
                 }
             }
         }
@@ -2709,15 +3007,20 @@ impl<'r, 'd> Ctx<'r, 'd> {
                 "ANIMATION_SAMPLER_OUTPUT_ACCESSOR_INVALID_FORMAT",
                 channel_sampler,
                 format!(
-                    "Invalid animation sampler output accessor format '{}' for path '{path}'.",
-                    describe(&oa)
+                    "Invalid animation sampler output accessor format '{}' for path '{path}'. Must be one of {}.",
+                    describe(&oa),
+                    format_list(&[match path {
+                        "rotation" => ROTATION_FORMATS,
+                        "weights" => WEIGHTS_FORMATS,
+                        _ => &[("VEC3", F, false)],
+                    }])
                 ),
             );
             return;
         }
         let per_key = if path == "weights" { morphs } else { 1 }
             * if interp == "CUBICSPLINE" { 3 } else { 1 };
-        let expected = ia.count.saturating_mul(per_key);
+        let expected = ia.count.saturating_mul(per_key as u64);
         if per_key > 0 && oa.count != expected {
             self.sink.error(
                 "ANIMATION_SAMPLER_OUTPUT_ACCESSOR_INVALID_COUNT",
@@ -2744,11 +3047,9 @@ impl<'r, 'd> Ctx<'r, 'd> {
                 })
                 .unwrap_or_default();
             for (e, len) in bad {
-                self.sink.error(
-                    "ACCESSOR_ANIMATION_SAMPLER_OUTPUT_NON_NORMALIZED_QUATERNION",
-                    channel_sampler,
-                    format!("Animation sampler output accessor element at indices {}..{} is not of unit length: {len}.", e * 4, e * 4 + 3),
-                );
+                self.sink.lazy(crate::report::Severity::Error, "ACCESSOR_ANIMATION_SAMPLER_OUTPUT_NON_NORMALIZED_QUATERNION", || {
+                    (channel_sampler.to_string(), format!("Animation sampler output accessor element at indices {}..{} is not of unit length: {len}.", e * 4, e * 4 + 3))
+                });
             }
         }
     }
@@ -2822,7 +3123,43 @@ impl<'r, 'd> Ctx<'r, 'd> {
         })
     }
 
-    pub fn finish(self) -> (Sink, Info) {
-        (self.sink, self.info)
+    /// The issues, and the asset statistics unless validation stopped at the asset object.
+    pub fn finish(self) -> (Sink, Option<Info>) {
+        (self.sink, (!self.aborted).then_some(self.info))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `compute_roots` against the slow definition, on random parent links with trees, chains,
+    /// loops and tails that lead into loops.
+    #[test]
+    fn roots_match_the_slow_walk() {
+        let root = Value::Null;
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = |k: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % k as u64) as usize
+        };
+        for round in 0..2000 {
+            let n = 1 + rnd(24);
+            let mut ctx = Ctx::new(&root, Sink::new(10), false, None);
+            ctx.parents = (0..n)
+                .map(|_| match rnd(4) {
+                    0 => None,
+                    _ => Some(rnd(n)), // may point at itself or close a loop
+                })
+                .collect();
+            let (fast, cyclic) = ctx.compute_roots();
+            for (i, &r) in fast.iter().enumerate() {
+                assert_eq!(r, ctx.root_of_slow(i), "round {round}, node {i}, parents {:?}", ctx.parents);
+                // A node is cyclic exactly when the walk does not end at a parentless node.
+                assert_eq!(cyclic[i], ctx.parents[r].is_some(), "round {round}, node {i}, parents {:?}", ctx.parents);
+            }
+        }
     }
 }

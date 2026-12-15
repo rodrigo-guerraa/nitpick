@@ -4,6 +4,25 @@ Measured 2026-12-15. Issues are compared as `(code, JSON pointer or byte offset)
 code reported at a different pointer counts as one miss and one extra. A report is "identical"
 only if every issue, down to infos and hints, matches.
 
+"Identical" in the table means the issue list. Comparing whole reports on the two Khronos
+suites (382 files), run from each model's folder as the expected reports were:
+
+| | Same in | Differs in |
+|---|---:|---:|
+| Issue code and pointer | 382 | 0 |
+| Severity | 382 | 0 |
+| Message text | 382 | 0 |
+| `info` block (statistics and resource list) | 382 | 0 |
+| Order of the issues | 363 | 19 |
+
+Like Khronos, nitpick lists what it found in the JSON first, then problems loading buffers and
+images, then problems in the accessor data. Inside the first group the two tools walk the
+document in a different order in places, which is the 19.
+
+Two kinds of message are reproduced only for the common cases, because Khronos quotes the Dart
+runtime there: a malformed URI (`FormatException: ...`) and malformed JSON, where nitpick says
+`Unexpected character` or `Unexpected end of input` at its own offset.
+
 ## Results
 
 | Corpus | Compared against | Files | Crashes | Same pass/fail | Identical error lists | Identical full reports |
@@ -54,8 +73,8 @@ external files against the model's folder either way.
 
 | | nitpick 0.1 | gltf_validator 2.0.0-dev.3.10 |
 |---|---:|---:|
-| Windows binary | 678 KB | 5.5 MB |
-| WASM build | 380 KB (140 KB gzipped) | — |
+| Windows binary | 757 KB | 5.5 MB |
+| WASM build | 419 KB (154 KB gzipped) | — |
 | Runtime dependencies | none | none (Dart AOT) |
 
 Speed: nitpick is 10–27× faster than gltf_validator when both validate the same folder. See

@@ -7,9 +7,9 @@ export async function load(wasmPath) {
   const { instance } = await WebAssembly.instantiate(readFileSync(wasmPath), {});
   const x = instance.exports;
   // Pass the file name when there is one: like Khronos, a .glb is read as GLB and a .gltf as
-  // JSON whatever the bytes say. Without a name the format is guessed from the first bytes.
+  // JSON whatever the bytes say. With no name, or another extension, the first bytes decide.
   return (bytes, name) => {
-    const glb = name === undefined ? -1 : /\.glb$/i.test(name) ? 1 : 0;
+    const glb = /\.glb$/i.test(name ?? "") ? 1 : /\.gltf$/i.test(name ?? "") ? 0 : -1;
     const ptr = x.nitpick_alloc(bytes.length);
     new Uint8Array(x.memory.buffer, ptr, bytes.length).set(bytes);
     const len = x.nitpick_validate(ptr, bytes.length, glb);

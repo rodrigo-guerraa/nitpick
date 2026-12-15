@@ -3,7 +3,7 @@
 [![CI](https://github.com/rodrigo-guerraa/nitpick/actions/workflows/ci.yml/badge.svg)](https://github.com/rodrigo-guerraa/nitpick/actions/workflows/ci.yml)
 
 A zero-dependency, pure-Rust glTF 2.0 validator for AI agents and asset pipelines: native CLI
-(~680 KB), MCP server, and a 380 KB WASM build (140 KB gzipped).
+(~760 KB), MCP server, and a 420 KB WASM build (155 KB gzipped).
 
 ```
 $ nitpick robot.glb
@@ -28,6 +28,7 @@ binary with no runtime, so an agent can check its own output in the loop.
 nitpick model.glb                 # human-readable report, exit 1 on errors
 nitpick model.glb --json          # Khronos-style JSON report (same field names)
 nitpick *.glb --strict            # warnings fail too
+nitpick model.glb --max-issues 0  # list every issue (default: the first 100)
 nitpick assets/                   # every .gltf/.glb under a folder, on all cores
 nitpick --mcp --root ./assets     # MCP server on stdio, tool: gltf_validate
 ```
@@ -39,6 +40,9 @@ MCP client config:
 ```
 
 `--root` refuses to read any file outside that folder, including buffers a `.gltf` points to.
+The MCP server always has a root: without `--root` it is the folder the server was started in.
+On the command line there is no limit unless you pass `--root`, so a `.gltf` from an untrusted
+source can make nitpick open any path it names (on Windows that includes network paths).
 
 WASM (browser or Node), from
 `cargo rustc --release --lib --target wasm32-unknown-unknown --crate-type cdylib`:
@@ -68,24 +72,32 @@ full list and what v1 leaves out.
 - **Zero-copy.** JSON strings and GLB data are borrowed from the input, never copied.
 - **No file system in the core.** External files go through a `Resolver` trait, so the same
   validator runs in a CLI, an MCP server or a browser.
-- **Never panics on bad input.** Tests feed every truncation and thousands of single-byte
-  corruptions of a valid file.
+- **Bad input is reported, not crashed on.** Tests feed every truncation and single-byte
+  corruption of a valid model and of each image header, and a structured fuzz test (JSON
+  numbers and strings swapped for boundary values, binary bytes flipped; 12,000 mutations,
+  integer overflow checks on in debug builds) runs in CI. The same mutator ran 880,000 times
+  over the Khronos suite files without a panic. Fuzzing is not proof: a code review found
+  crashes it had missed, all fixed since; see [REVIEW.md](REVIEW.md).
 
 ## Status
 
 v0.1. Issue codes, JSON pointers and severities follow the Khronos glTF-Validator. Measured
 against it ([PARITY.md](PARITY.md)):
 
-- **Khronos's own test suites, 382 files (`test/base` and `test/ext`):** every report identical,
-  down to infos and hints. CI checks this on every push.
-- **500 real game assets:** every report identical to the Khronos validator's.
+- **Khronos's own test suites, 382 files (`test/base` and `test/ext`):** the same issues in
+  every report, down to infos and hints: same code, pointer, severity and message text, and the
+  same `info` block. CI checks code and pointer on every push. What still differs is the order
+  of the issues, in 19 of the 382 reports.
+- **500 real game assets:** the same issues (code and pointer) as the Khronos validator in
+  every report.
 - **glTF-Sample-Assets, 127 GLB files:** same pass/fail and identical error lists on all 127.
   The 8 full reports that differ are changes between Khronos 3.10 and 3.11, explained in PARITY.md.
-- **0 crashes** on those files, on 2,687 real game assets, and on fuzzed corruptions.
+- **0 crashes** on those files and on 2,687 real game assets.
 - **10–27× faster** than the Khronos validator on the same folders ([SPEED.md](SPEED.md)).
 - **Native == WASM:** identical reports from both builds on 665 models (the samples, the test
   suites' GLB files, 500 game assets and the repo's test model). CI checks this on every push,
-  with the 127 samples.
+  with the 127 samples, and with models whose sizes and counts exceed 4 GiB (which a 32-bit
+  build must not truncate).
 
 ## Build and test
 
@@ -96,7 +108,7 @@ cargo rustc --release --lib --target wasm32-unknown-unknown --crate-type cdylib
 node wasm/parity.mjs target/release/nitpick target/wasm32-unknown-unknown/release/nitpick.wasm tests/models
 ```
 
-CI runs clippy, the tests and a CLI smoke test on Linux, macOS and Windows, then the Khronos
-test suites and the native == WASM check on Linux. Binary sizes have budgets: 1 MiB native, 512 KiB WASM.
+CI runs clippy, the tests (release and debug) and a CLI smoke test on Linux, macOS and Windows,
+then the Khronos test suites and the native == WASM check on Linux. Binary sizes have budgets: 1 MiB native, 512 KiB WASM.
 
 License: MIT OR Apache-2.0.

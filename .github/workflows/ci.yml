@@ -32,6 +32,9 @@ jobs:
       - name: Tests
         run: cargo test --release
 
+      - name: Tests, debug build (integer overflow checks on)
+        run: cargo test
+
       - name: Build release binary (path-remapped)
         run: RUSTFLAGS="--remap-path-prefix=$HOME=/home --remap-path-prefix=$GITHUB_WORKSPACE=/src" cargo build --release
 
@@ -90,18 +93,20 @@ jobs:
       - name: Native == WASM on the repo's models
         run: node wasm/parity.mjs target/release/nitpick target/wasm32-unknown-unknown/release/nitpick.wasm tests/models
 
-      - name: Fetch the 127 glTF-Sample-Assets GLB files
+      - name: Fetch the glTF-Sample-Assets GLB files (pinned commit)
         run: |
-          git clone --depth 1 --filter=blob:none --sparse https://github.com/KhronosGroup/glTF-Sample-Assets.git "$RUNNER_TEMP/samples"
-          cd "$RUNNER_TEMP/samples"
+          git init -q "$RUNNER_TEMP/samples" && cd "$RUNNER_TEMP/samples"
+          git remote add origin https://github.com/KhronosGroup/glTF-Sample-Assets.git
           git sparse-checkout set --no-cone '/Models/*/glTF-Binary/*.glb'
+          git fetch -q --depth 1 --filter=blob:none origin 6927e3f720516e33929f0361d564a2c075f4b3d2
+          git checkout -q FETCH_HEAD
           find Models -name '*.glb' | wc -l
 
       - name: Native == WASM on the sample models
         run: node wasm/parity.mjs target/release/nitpick target/wasm32-unknown-unknown/release/nitpick.wasm "$RUNNER_TEMP/samples/Models"
 
   khronos:
-    name: Khronos test suites (identical reports)
+    name: Khronos test suites (same issue codes and pointers)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -118,11 +123,37 @@ jobs:
           git fetch -q --depth 1 origin 40a561dad1bfaee4f1adbcb3d0fb0718fdf6b200
           git checkout -q FETCH_HEAD
 
-      - name: test/base, every report identical
+      - name: test/base, every issue list identical
         run: python3 -I scripts/parity.py target/release/nitpick "$RUNNER_TEMP/khronos/test/base" base.json --require-exact
 
-      - name: test/ext, every report identical
+      - name: test/ext, every issue list identical
         run: python3 -I scripts/parity.py target/release/nitpick "$RUNNER_TEMP/khronos/test/ext" ext.json --require-exact
+
+  # The two jobs below are new and have not been seen green yet, so they do not fail the run.
+  # Remove `continue-on-error` once they pass.
+  bits32:
+    name: Tests on a 32-bit target
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-pc-windows-msvc
+      - name: Tests, debug build, usize = 32 bits
+        run: cargo test --target i686-pc-windows-msvc
+
+  miri:
+    name: Miri (JSON arena, allocator)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - name: Unit tests of the unsafe code under Miri
+        run: cargo miri test --lib -- 'json::' 'fastalloc::'
 
   hygiene:
     name: No hardcoded home paths

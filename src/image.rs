@@ -11,6 +11,14 @@ pub struct Info {
     /// Custom color primaries or transfer (ICC profile, odd gamma or chromaticities),
     /// animation, or non-square pixels: things glTF says a viewer can ignore.
     pub unsupported_features: bool,
+    /// Bits per channel, and the pixel layout (`rgb`, `rgba`, `luminance`, `luminance-alpha`)
+    /// when the header says. For the `resources` list of the report.
+    pub bits: u8,
+    pub format: Option<&'static str>,
+    /// `srgb` or `custom`; None when the format carries no such information (JPEG).
+    pub primaries: Option<&'static str>,
+    /// `linear`, `srgb` or `custom`.
+    pub transfer: Option<&'static str>,
 }
 
 /// Why a header could not be read, in Khronos's three categories.
@@ -93,6 +101,10 @@ fn jpeg(b: &[u8]) -> Result<Info, Error> {
                 height: u32::from(body[1]) << 8 | u32::from(body[2]),
                 width: u32::from(body[3]) << 8 | u32::from(body[4]),
                 unsupported_features: false,
+                bits: body[0],
+                format: Some(if body[5] == 3 { "rgb" } else { "luminance" }),
+                primaries: None,
+                transfer: None,
             });
         }
         i += len - 2;
@@ -112,7 +124,7 @@ enum Color {
 fn png(b: &[u8]) -> Result<Info, Error> {
     const WRONG: Error = Error::Invalid("Wrong chunk length.");
     let (mut transfer, mut primaries) = (Color::Unknown, Color::Unknown);
-    let (mut header, mut non_square) = (None::<&[u8]>, false);
+    let (mut header, mut non_square, mut has_trns) = (None::<&[u8]>, false, false);
     let mut i = 8;
     loop {
         let head = b.get(i..i + 8).ok_or(Error::Eos)?;
@@ -143,6 +155,11 @@ fn png(b: &[u8]) -> Result<Info, Error> {
                 if transfer == Color::Unknown {
                     transfer = Color::Srgb;
                 }
+                let name = |c: Color| match c {
+                    Color::Linear => "linear",
+                    Color::Custom => "custom",
+                    _ => "srgb",
+                };
                 return Ok(Info {
                     mime: "image/png",
                     width: be32(h, 0),
@@ -150,6 +167,17 @@ fn png(b: &[u8]) -> Result<Info, Error> {
                     unsupported_features: primaries == Color::Custom
                         || transfer == Color::Custom
                         || non_square,
+                    bits: h[8],
+                    // Colour type: 0 grey, 2 truecolour, 3 indexed, 4 grey + alpha, 6 RGBA.
+                    format: match h[9] {
+                        0 => Some(if has_trns { "luminance-alpha" } else { "luminance" }),
+                        2 | 3 => Some(if has_trns { "rgba" } else { "rgb" }),
+                        4 => Some("luminance-alpha"),
+                        6 => Some("rgba"),
+                        _ => None,
+                    },
+                    primaries: Some(name(primaries)),
+                    transfer: Some(name(transfer)),
                 });
             }
             _ => {}
@@ -174,6 +202,7 @@ fn png(b: &[u8]) -> Result<Info, Error> {
                 };
             }
             b"pHYs" => non_square |= be32(data, 0) != be32(data, 4),
+            b"tRNS" => has_trns = true,
             _ => {}
         }
         // Data, then the 4-byte CRC.
@@ -185,7 +214,8 @@ fn png(b: &[u8]) -> Result<Info, Error> {
 
 fn webp(b: &[u8]) -> Result<Info, Error> {
     // Khronos waits for 30 header bytes (25 for VP8L) before deciding.
-    let need = if b[15] == 0x4C { 25 } else { 30 };
+    // `detect` only guarantees 14 bytes, so the byte that tells VP8L apart may be missing.
+    let need = if b.get(15) == Some(&0x4C) { 25 } else { 30 };
     if b.len() < need {
         return Err(Error::Eos);
     }
@@ -193,10 +223,11 @@ fn webp(b: &[u8]) -> Result<Info, Error> {
     if &b[0..4] != b"RIFF" || &b[8..12] != b"WEBP" {
         return Err(wrong);
     }
-    let (width, height, custom, anim) = match &b[12..16] {
+    let (width, height, custom, anim, alpha) = match &b[12..16] {
         b"VP8 " => (
             u32::from(u16::from_le_bytes([b[26], b[27]]) & 0x3FFF),
             u32::from(u16::from_le_bytes([b[28], b[29]]) & 0x3FFF),
+            false,
             false,
             false,
         ),
@@ -205,12 +236,14 @@ fn webp(b: &[u8]) -> Result<Info, Error> {
             1 + ((u32::from(b[22]) >> 6) | (u32::from(b[23]) << 2) | (u32::from(b[24] & 0xF) << 10)),
             false,
             false,
+            b[24] & 0x10 != 0,
         ),
         b"VP8X" => (
             1 + (u32::from(b[24]) | u32::from(b[25]) << 8 | u32::from(b[26]) << 16),
             1 + (u32::from(b[27]) | u32::from(b[28]) << 8 | u32::from(b[29]) << 16),
             b[20] & 0x20 != 0,
             b[20] & 2 != 0,
+            b[20] & 0x10 != 0,
         ),
         _ => return Err(wrong),
     };
@@ -219,6 +252,10 @@ fn webp(b: &[u8]) -> Result<Info, Error> {
         width,
         height,
         unsupported_features: custom || anim,
+        bits: 8,
+        format: Some(if alpha { "rgba" } else { "rgb" }),
+        primaries: Some(if custom { "custom" } else { "srgb" }),
+        transfer: Some(if custom { "custom" } else { "srgb" }),
     })
 }
 
@@ -249,7 +286,7 @@ mod tests {
         let ok = png_with(&[(b"IHDR", ihdr(4, 2)), (b"IDAT", vec![])]);
         assert_eq!(
             decode(&ok),
-            Ok(Info { mime: "image/png", width: 4, height: 2, unsupported_features: false })
+            Ok(Info { mime: "image/png", width: 4, height: 2, unsupported_features: false, bits: 8, format: Some("rgba"), primaries: Some("srgb"), transfer: Some("srgb") })
         );
         let gamma = png_with(&[(b"IHDR", ihdr(4, 2)), (b"gAMA", 22000u32.to_be_bytes().to_vec()), (b"IDAT", vec![])]);
         assert!(decode(&gamma).unwrap().unsupported_features);

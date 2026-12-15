@@ -25,6 +25,10 @@ fn attrs_of<'a>(p: &'a Value<'a>) -> &'a [crate::json::Member<'a>] {
     p.get("attributes").and_then(Value::as_object).unwrap_or(&[])
 }
 
+/// Largest sparse accessor without a buffer view that is expanded for the per-element checks
+/// (16.7 million components, 128 MB as f64). Bigger ones are skipped.
+const MAX_UNBACKED_COMPONENTS: usize = 1 << 24;
+
 /// Khronos's tolerance on the length of a unit vector.
 const UNIT_LENGTH_THRESHOLD: f64 = 0.00674;
 
@@ -51,32 +55,21 @@ pub(crate) fn dart(x: f64) -> String {
 
 impl Ctx<'_, '_> {
     /// Bytes of a buffer view from `offset` to the view's end.
-    fn view_bytes(&self, bv: usize, offset: usize) -> Option<&[u8]> {
-        let v = self.views.get(bv)?.as_ref()?;
-        let buf = self.buffers.get(v.buffer)?.as_deref()?;
-        let start = v.offset.checked_add(offset)?;
-        buf.get(start..v.offset.checked_add(v.length)?)
+    fn view_bytes(&self, bv: usize, offset: u64) -> Option<&[u8]> {
+        self.view_slice(self.views.get(bv)?.as_ref()?, offset)
     }
 
     /// The accessor's own buffer view data, ignoring any sparse substitution.
     fn base_view(&self, i: usize, a: &Accessor) -> Option<View<'_>> {
         let bv = self.views.get(a.buffer_view?)?.as_ref()?;
-        let bytes = self.view_bytes(a.buffer_view?, a.byte_offset)?;
-        let stride = bv.stride.unwrap_or(a.layout.element_size);
-        let needed = stride.checked_mul(a.count.checked_sub(1)?)?.checked_add(a.layout.last_size)?;
-        (bytes.len() >= needed && self.accessors.get(i)?.is_some()).then_some(View {
-            bytes,
-            stride,
-            count: a.count,
-            layout: a.layout,
-            normalized: a.normalized,
-        })
+        self.accessors.get(i)?.as_ref()?;
+        Self::view_over(self.view_slice(bv, a.byte_offset)?, bv.stride, a)
     }
 
     /// Sparse indices of accessor `i`, decoded, or None if they cannot be read.
     fn sparse_indices(&self, i: usize) -> Option<Vec<u64>> {
         let s = self.root.get("accessors")?.as_array()?.get(i)?.get("sparse")?;
-        let count = s.get("count")?.as_uint()? as usize;
+        let count = usize::try_from(s.get("count")?.as_uint()?).ok()?;
         let ix = s.get("indices")?;
         let ct = ix.get("componentType")?.as_uint()?;
         let size = match ct {
@@ -85,8 +78,8 @@ impl Ctx<'_, '_> {
             UNSIGNED_INT => 4,
             _ => return None,
         };
-        let off = ix.get("byteOffset").and_then(Value::as_uint).unwrap_or(0) as usize;
-        let bytes = self.view_bytes(ix.get("bufferView")?.as_uint()? as usize, off)?;
+        let off = ix.get("byteOffset").and_then(Value::as_uint).unwrap_or(0);
+        let bytes = self.view_bytes(us(ix.get("bufferView")?.as_uint()?), off)?;
         let bytes = bytes.get(..count.checked_mul(size)?)?;
         Some(
             bytes
@@ -104,10 +97,22 @@ impl Ctx<'_, '_> {
     /// None when the data cannot be read; such accessors are reported elsewhere.
     fn components(&self, i: usize, a: &Accessor) -> Option<Vec<f64>> {
         let n = a.layout.components;
-        let mut out = vec![0.0; a.count.checked_mul(n)?];
-        if a.buffer_view.is_some() {
-            let v = self.base_view(i, a)?;
-            for e in 0..a.count {
+        let count = usize::try_from(a.count).ok()?;
+        let total = count.checked_mul(n)?;
+        // Look at the data before allocating: with a buffer view, `count` is bounded by the
+        // bytes really present. Without one nothing backs `count` (a 400-byte file can declare
+        // 10^12 elements), so the copy is refused above a fixed size instead of taking the
+        // machine's memory.
+        let base = match a.buffer_view {
+            Some(_) => Some(self.base_view(i, a)?),
+            None => None,
+        };
+        if base.is_none() && total > MAX_UNBACKED_COMPONENTS {
+            return None;
+        }
+        let mut out = vec![0.0; total];
+        if let Some(v) = base {
+            for e in 0..count {
                 for c in 0..n {
                     out[e * n + c] = v.raw(e, c);
                 }
@@ -119,8 +124,8 @@ impl Ctx<'_, '_> {
             let s = self.root.get("accessors")?.as_array()?.get(i)?.get("sparse")?;
             let indices = self.sparse_indices(i)?;
             let vals = s.get("values")?;
-            let off = vals.get("byteOffset").and_then(Value::as_uint).unwrap_or(0) as usize;
-            let bytes = self.view_bytes(vals.get("bufferView")?.as_uint()? as usize, off)?;
+            let off = vals.get("byteOffset").and_then(Value::as_uint).unwrap_or(0);
+            let bytes = self.view_bytes(us(vals.get("bufferView")?.as_uint()?), off)?;
             let k = indices.len();
             let needed = a.layout.element_size.checked_mul(k.checked_sub(1)?)?.checked_add(a.layout.last_size)?;
             if bytes.len() < needed {
@@ -129,7 +134,7 @@ impl Ctx<'_, '_> {
             let values = View { bytes, stride: a.layout.element_size, count: k, layout: a.layout, normalized: a.normalized };
             for (j, &idx) in indices.iter().enumerate() {
                 let idx = idx as usize;
-                if idx >= a.count {
+                if idx >= count {
                     return None; // reported as ACCESSOR_SPARSE_INDEX_OOB
                 }
                 for c in 0..n {
@@ -146,7 +151,7 @@ impl Ctx<'_, '_> {
         let n = a.layout.components;
         if !a.sparse {
             if let Some(v) = self.base_view(i, a) {
-                for e in 0..a.count {
+                for e in 0..v.count {
                     for c in 0..n {
                         f(e * n + c, v.raw(e, c));
                     }
@@ -173,10 +178,10 @@ impl Ctx<'_, '_> {
                 if let Some(l) = last
                     && v <= l
                 {
-                    self.sink.error("ACCESSOR_SPARSE_INDICES_NON_INCREASING", p.clone(), format!("Accessor sparse indices element at index {k} is less than or equal to previous: {v} <= {l}."));
+                    self.sink.lazy(crate::report::Severity::Error, "ACCESSOR_SPARSE_INDICES_NON_INCREASING", || (p.clone(), format!("Accessor sparse indices element at index {k} is less than or equal to previous: {v} <= {l}.")));
                 }
-                if v >= a.count as u64 {
-                    self.sink.error("ACCESSOR_SPARSE_INDEX_OOB", p.clone(), format!("Accessor sparse indices element at index {k} is greater than or equal to the number of accessor elements: {v} >= {}.", a.count));
+                if v >= a.count {
+                    self.sink.lazy(crate::report::Severity::Error, "ACCESSOR_SPARSE_INDEX_OOB", || (p.clone(), format!("Accessor sparse indices element at index {k} is greater than or equal to the number of accessor elements: {v} >= {}.", a.count)));
                 }
                 last = Some(v);
             }
@@ -190,7 +195,10 @@ impl Ctx<'_, '_> {
         for ch in &checks {
             let Some(a) = self.accessor(ch.acc) else { continue };
             let n = a.layout.components;
-            if let Some(issues) = self.float_fast_path(ch, &a) {
+            // Once the sink is full nothing more is recorded: one issue past the room left is
+            // enough to mark the report truncated, so stop building messages there.
+            let room = self.sink.room("ACCESSOR_VECTOR3_NON_UNIT");
+            if let Some(issues) = self.float_fast_path(ch, &a, room) {
                 for (code, msg) in issues {
                     self.sink.error(code, ch.ptr.clone(), msg);
                 }
@@ -212,6 +220,9 @@ impl Ctx<'_, '_> {
             let mut issues: Vec<(&'static str, String)> = Vec::new();
             let mut sum = 0.0f64;
             self.each_component(ch.acc, &a, |k, x| {
+                if issues.len() > room {
+                    return;
+                }
                 let c = k % n;
                 match ch.kind {
                     Check::Normal | Check::Tangent => {
@@ -257,14 +268,17 @@ impl Ctx<'_, '_> {
     /// The common case of `element_checks`, read straight from the buffer: float NORMAL,
     /// TANGENT or COLOR_0 data without sparse substitution. Same arithmetic and messages as
     /// the general path; None when the case does not apply.
-    fn float_fast_path(&self, ch: &ElemCheck, a: &Accessor) -> Option<Vec<(&'static str, String)>> {
+    fn float_fast_path(&self, ch: &ElemCheck, a: &Accessor, room: usize) -> Option<Vec<(&'static str, String)>> {
         if a.sparse || a.ct != FLOAT || matches!(ch.kind, Check::Ibm) {
             return None;
         }
         let v = self.base_view(ch.acc, a)?;
         let n = a.layout.components;
         let mut issues = Vec::new();
-        for e in 0..a.count {
+        for e in 0..v.count {
+            if issues.len() > room {
+                break;
+            }
             let k0 = e * n;
             // One bounds check per element (base_view guaranteed the bytes exist).
             let el = &v.bytes[e * v.stride..e * v.stride + n * 4];
@@ -340,7 +354,7 @@ impl Ctx<'_, '_> {
                 if self.node_mesh.get(ni).copied().flatten() != Some(m) {
                     continue;
                 }
-                let Some(si) = node.get("skin").and_then(Value::as_uint).map(|s| s as usize) else { continue };
+                let Some(si) = node.get("skin").and_then(Value::as_uint).map(us) else { continue };
                 let Some(joints) = skins.get(si).and_then(|s| s.get("joints")).and_then(Value::as_array) else { continue };
                 if limit.is_none_or(|(n, _)| joints.len() < n) {
                     limit = Some((joints.len(), si));
@@ -356,13 +370,13 @@ impl Ctx<'_, '_> {
                     continue;
                 }
                 let acc_of = |name: &str| -> Option<usize> {
-                    attrs.iter().find(|(k, _)| k == name)?.1.as_uint().map(|n| n as usize)
+                    attrs.iter().find(|(k, _)| k == name)?.1.as_uint().map(us)
                 };
                 // The primitive's vertex count: the first attribute with a valid accessor.
                 let vertex_count = attrs
                     .iter()
                     .filter_map(|(_, v)| v.as_uint())
-                    .find_map(|n| self.accessor(n as usize))
+                    .find_map(|n| self.accessor(us(n)))
                     .map(|a| a.count);
                 let mut joints = Vec::new();
                 let mut weights = Vec::new();
@@ -417,7 +431,7 @@ impl Ctx<'_, '_> {
             for s in 0..joints.len() {
                 let Some(&joint) = joints[s].get(k) else { break 'outer };
                 if joint > max_joint {
-                    self.sink.error("ACCESSOR_JOINTS_INDEX_OOB", format!("{ap}/JOINTS_{s}"), format!("Joints accessor element at index {k} (component index {}) has value {joint} that is greater than the maximum joint index ({max_joint}) set by skin {skin}.", k % 4));
+                    self.sink.lazy(crate::report::Severity::Error, "ACCESSOR_JOINTS_INDEX_OOB", || (format!("{ap}/JOINTS_{s}"), format!("Joints accessor element at index {k} (component index {}) has value {joint} that is greater than the maximum joint index ({max_joint}) set by skin {skin}.", k % 4)));
                     continue;
                 }
                 let Some(&weight) = weights[s].get(k) else { break 'outer };
@@ -426,22 +440,22 @@ impl Ctx<'_, '_> {
                     if unique {
                         seen.push(joint);
                     } else {
-                        self.sink.error("ACCESSOR_JOINTS_INDEX_DUPLICATE", format!("{ap}/JOINTS_{s}"), format!("Joints accessor element at index {k} (component index {}) has value {joint} that is already in use for the vertex.", k % 4));
+                        self.sink.lazy(crate::report::Severity::Error, "ACCESSOR_JOINTS_INDEX_DUPLICATE", || (format!("{ap}/JOINTS_{s}"), format!("Joints accessor element at index {k} (component index {}) has value {joint} that is already in use for the vertex.", k % 4)));
                     }
                     if weight < 0.0 {
-                        self.sink.error("ACCESSOR_WEIGHTS_NEGATIVE", format!("{ap}/WEIGHTS_{s}"), format!("Weights accessor element at index {k} (component index {}) has negative value {}.", k % 4, dart(weight)));
+                        self.sink.lazy(crate::report::Severity::Error, "ACCESSOR_WEIGHTS_NEGATIVE", || (format!("{ap}/WEIGHTS_{s}"), format!("Weights accessor element at index {k} (component index {}) has negative value {}.", k % 4, dart(weight))));
                     } else if unique {
                         sum = (sum + weight) as f32 as f64; // Khronos keeps the sum at float32 precision
                         threshold += 2e-7;
                     }
                 } else if joint != 0.0 {
-                    self.sink.warn("ACCESSOR_JOINTS_USED_ZERO_WEIGHT", format!("{ap}/JOINTS_{s}"), format!("Joints accessor element at index {k} (component index {}) is used with zero weight but has non-zero value ({joint}).", k % 4));
+                    self.sink.lazy(crate::report::Severity::Warning, "ACCESSOR_JOINTS_USED_ZERO_WEIGHT", || (format!("{ap}/JOINTS_{s}"), format!("Joints accessor element at index {k} (component index {}) is used with zero weight but has non-zero value ({joint}).", k % 4)));
                 }
             }
             if k % 4 == 3 {
                 if (sum - 1.0).abs() > threshold {
                     for s in 0..joints.len() {
-                        self.sink.error("ACCESSOR_WEIGHTS_NON_NORMALIZED", format!("{ap}/WEIGHTS_{s}"), format!("Weights accessor elements (at indices {}..{k}) have non-normalized sum: {}.", k - 3, dart(sum)));
+                        self.sink.lazy(crate::report::Severity::Error, "ACCESSOR_WEIGHTS_NON_NORMALIZED", || (format!("{ap}/WEIGHTS_{s}"), format!("Weights accessor elements (at indices {}..{k}) have non-normalized sum: {}.", k - 3, dart(sum))));
                     }
                 }
                 seen.clear();

@@ -1,7 +1,8 @@
 //! Read-only file mapping without dependencies. Validation reads the JSON, the accessor data
 //! and a few image header bytes; mapping the file means the other pages (mostly texture data,
 //! about half of a typical GLB) are never copied or even touched.
-//! Windows uses the Win32 mapping API; elsewhere, or if mapping fails, the file is read.
+//! Windows uses the Win32 mapping API for files on local fixed disks; elsewhere (other
+//! systems, network shares, removable drives), or if mapping fails, the file is read.
 
 use std::ops::Deref;
 use std::path::Path;
@@ -43,6 +44,25 @@ pub mod win {
         fn MapViewOfFile(h: isize, access: u32, hi: u32, lo: u32, len: usize) -> *const u8;
         fn UnmapViewOfFile(p: *const u8) -> i32;
         fn CloseHandle(h: isize) -> i32;
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+    const DRIVE_FIXED: u32 = 3;
+
+    /// True if `path` is on a local fixed disk. Only those are mapped: reading a mapped page
+    /// from a network share or a removable drive that has gone away raises a structured
+    /// exception, which would kill the process, where `std::fs::read` just returns an error.
+    fn on_fixed_disk(path: &Path) -> bool {
+        use std::path::{Component, Prefix};
+        let root: Option<Vec<u16>> = match path.components().next() {
+            Some(Component::Prefix(p)) => match p.kind() {
+                Prefix::Disk(d) | Prefix::VerbatimDisk(d) => Some(vec![d as u16, b':' as u16, b'\\' as u16, 0]),
+                _ => return false, // UNC and device paths
+            },
+            // A relative or rooted path is on the current drive (a null root means that).
+            _ => None,
+        };
+        // SAFETY: the argument is a NUL-terminated UTF-16 string, or null.
+        unsafe { GetDriveTypeW(root.as_ref().map_or(std::ptr::null(), |r| r.as_ptr())) == DRIVE_FIXED }
     }
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 1;
@@ -66,6 +86,9 @@ pub mod win {
 
     impl Map {
         pub fn new(path: &Path) -> Option<Map> {
+            if !on_fixed_disk(path) {
+                return None; // the caller reads the file instead
+            }
             let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
             // SAFETY: plain Win32 calls; every handle is closed below, the view in Drop.
             unsafe {
@@ -107,5 +130,23 @@ pub mod win {
                 CloseHandle(self.file);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Mapping (or the read fallback) returns the file's bytes; a missing file is an error.
+    #[test]
+    fn open_reads_the_file() {
+        let dir = std::env::temp_dir().join(format!("nitpick-mmap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.bin");
+        std::fs::write(&file, b"hello").unwrap();
+        assert_eq!(&*super::open(&file).unwrap(), b"hello");
+        let empty = dir.join("empty.bin");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(&*super::open(&empty).unwrap(), b"");
+        assert!(super::open(&dir.join("missing.bin")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
