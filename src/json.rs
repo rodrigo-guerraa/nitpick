@@ -550,7 +550,8 @@ mod tests {
             assert_eq!(got.to_bits(), t.parse::<f64>().unwrap().to_bits(), "{t}");
         }
         let mut x = 0x9E37_79B9_7F4A_7C15u64;
-        for _ in 0..200_000 {
+        // Miri runs this a few hundred times slower; a short run still covers the code.
+        for _ in 0..if cfg!(miri) { 300 } else { 200_000 } {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;

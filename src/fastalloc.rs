@@ -128,7 +128,7 @@ mod tests {
         assert_eq!(class_size((256 << 10) + 1), None);
         assert_eq!(class(&Layout::from_size_align(64, 32).unwrap()), None);
         // Every class can hold what it is given, and big blocks are at most twice the request.
-        for size in 1..=(300usize << 10) {
+        for size in (1..=(300usize << 10)).step_by(if cfg!(miri) { 997 } else { 1 }) {
             if let Some(c) = class_size(size) {
                 assert!(size <= c);
                 assert!(c <= 1024 || size > c / 2);
@@ -141,10 +141,16 @@ mod tests {
     #[test]
     fn realloc_and_reuse() {
         let a = FastAlloc;
-        let sizes = [1usize, 16, 17, 200, 1024, 1025, 5000, 40_000, 70_000, 200_000, 300_000];
+        // Under Miri every byte written is slow, so fewer and smaller sizes: one per kind of
+        // class (slab, kept block, system).
+        let sizes: &[usize] = if cfg!(miri) {
+            &[1, 17, 1024, 1025, 40_000, 300_000]
+        } else {
+            &[1, 16, 17, 200, 1024, 1025, 5000, 40_000, 70_000, 200_000, 300_000]
+        };
         unsafe {
-            for &from in &sizes {
-                for &to in &sizes {
+            for &from in sizes {
+                for &to in sizes {
                     let l = Layout::from_size_align(from, 8).unwrap();
                     let p = a.alloc(l);
                     // Blocks from the size classes are 16-aligned; a request too big for them
@@ -152,11 +158,13 @@ mod tests {
                     // (8 here, and 32-bit Windows gives exactly that).
                     let align = if class(&l).is_some() { 16 } else { l.align() };
                     assert!(!p.is_null() && (p as usize).is_multiple_of(align), "{from} bytes");
-                    for i in 0..from {
+                    // Mark the block sparsely: enough to notice a wrong copy, cheap under Miri.
+                    let step = if cfg!(miri) { 4099 } else { 1 };
+                    for i in (0..from).step_by(step) {
                         p.add(i).write(i as u8);
                     }
                     let q = a.realloc(p, l, to);
-                    for i in 0..from.min(to) {
+                    for i in (0..from.min(to)).step_by(step) {
                         assert_eq!(q.add(i).read(), i as u8, "{from} -> {to}");
                     }
                     a.dealloc(q, Layout::from_size_align(to, 8).unwrap());
