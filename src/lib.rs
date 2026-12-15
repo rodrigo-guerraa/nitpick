@@ -9,6 +9,7 @@
 pub mod codes;
 mod data;
 mod glb;
+mod image;
 pub mod json;
 pub mod mcp;
 pub mod report;
@@ -196,12 +197,23 @@ mod wasm {
         drop(unsafe { Vec::from_raw_parts(ptr, 0, len) });
     }
 
+    /// Validates `len` bytes at `ptr`. `glb` says how to read them, as a file extension
+    /// would: 1 = GLB, 0 = glTF JSON, anything else = decide from the first bytes.
+    ///
     /// # Safety
     /// `ptr` must point to `len` initialised bytes.
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn nitpick_validate(ptr: *const u8, len: usize) -> usize {
+    pub unsafe extern "C" fn nitpick_validate(ptr: *const u8, len: usize, glb: i32) -> usize {
         let data = unsafe { std::slice::from_raw_parts(ptr, len) };
-        let report = crate::validate(data, "input", &mut crate::NoResolver, &Default::default());
+        let opts = crate::Options {
+            glb: match glb {
+                1 => Some(true),
+                0 => Some(false),
+                _ => None,
+            },
+            ..Default::default()
+        };
+        let report = crate::validate(data, "input", &mut crate::NoResolver, &opts);
         REPORT.with(|r| {
             *r.borrow_mut() = report.to_json().into_bytes();
             r.borrow().len()

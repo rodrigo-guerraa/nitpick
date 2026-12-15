@@ -3,7 +3,7 @@
 [![CI](https://github.com/rodrigo-guerraa/nitpick/actions/workflows/ci.yml/badge.svg)](https://github.com/rodrigo-guerraa/nitpick/actions/workflows/ci.yml)
 
 A zero-dependency, pure-Rust glTF 2.0 validator for AI agents and asset pipelines: native CLI
-(~570 KB), MCP server, and a 283 KB WASM build (110 KB gzipped).
+(~680 KB), MCP server, and a 380 KB WASM build (140 KB gzipped).
 
 ```
 $ nitpick robot.glb
@@ -40,11 +40,15 @@ MCP client config:
 
 `--root` refuses to read any file outside that folder, including buffers a `.gltf` points to.
 
-WASM (browser or Node), from `cargo build --release --lib --target wasm32-unknown-unknown`:
+WASM (browser or Node), from
+`cargo rustc --release --lib --target wasm32-unknown-unknown --crate-type cdylib`:
 
 ```
 node wasm/nitpick.mjs nitpick.wasm model.glb      # prints the same JSON report as --json
 ```
+
+From JavaScript, `validate(bytes, name)` in `wasm/nitpick.mjs` returns the report. The name's
+extension (`.glb` or `.gltf`) decides how the bytes are read, as on the command line.
 
 The WASM build has no file system: it validates one GLB (or self-contained `.gltf`) from memory,
 and external files are the caller's job.
@@ -53,8 +57,9 @@ and external files are the caller's job.
 
 GLB container, strict JSON, the glTF 2.0 schema for every core object, index references,
 buffer/accessor bounds and alignment, declared min/max against the real data, NaN/Inf, index
-ranges, attribute formats, morph targets, node loops, skins, animation timing and output counts,
-materials, image headers, cameras, and extension declarations. See [SCOPE.md](SCOPE.md) for the
+ranges, attribute formats, unit-length normals and tangents, color ranges, skinning weights and
+joints, morph targets, node loops, skins and skinned nodes, animation timing and output counts,
+materials, image decoding (PNG, JPEG, WebP), cameras, and the 22 extensions Khronos validates. See [SCOPE.md](SCOPE.md) for the
 full list and what v1 leaves out.
 
 ## Design
@@ -71,25 +76,27 @@ full list and what v1 leaves out.
 v0.1. Issue codes, JSON pointers and severities follow the Khronos glTF-Validator. Measured
 against it ([PARITY.md](PARITY.md)):
 
+- **Khronos's own test suites, 382 files (`test/base` and `test/ext`):** every report identical,
+  down to infos and hints. CI checks this on every push.
+- **500 real game assets:** every report identical to the Khronos validator's.
 - **glTF-Sample-Assets, 127 GLB files:** same pass/fail and identical error lists on all 127.
-- **Khronos's own test suite, 263 files:** 255 same pass/fail, 229 identical reports.
+  The 8 full reports that differ are changes between Khronos 3.10 and 3.11, explained in PARITY.md.
 - **0 crashes** on those files, on 2,687 real game assets, and on fuzzed corruptions.
-- **11–25× faster** than the Khronos validator on the same folders ([SPEED.md](SPEED.md)).
-- **Native == WASM:** identical reports from both builds on 628 models (the samples, 500 game
-  assets and the repo's test model). CI checks this on every push, with the 127 samples.
-
-What nitpick does not check yet is listed in PARITY.md.
+- **10–27× faster** than the Khronos validator on the same folders ([SPEED.md](SPEED.md)).
+- **Native == WASM:** identical reports from both builds on 665 models (the samples, the test
+  suites' GLB files, 500 game assets and the repo's test model). CI checks this on every push,
+  with the 127 samples.
 
 ## Build and test
 
 ```
 cargo build --release
 cargo test
-cargo build --release --lib --target wasm32-unknown-unknown
+cargo rustc --release --lib --target wasm32-unknown-unknown --crate-type cdylib
 node wasm/parity.mjs target/release/nitpick target/wasm32-unknown-unknown/release/nitpick.wasm tests/models
 ```
 
-CI runs clippy, the tests and a CLI smoke test on Linux, macOS and Windows, then the
-native == WASM check on Linux. Binary sizes have budgets: 1 MiB native, 512 KiB WASM.
+CI runs clippy, the tests and a CLI smoke test on Linux, macOS and Windows, then the Khronos
+test suites and the native == WASM check on Linux. Binary sizes have budgets: 1 MiB native, 512 KiB WASM.
 
 License: MIT OR Apache-2.0.

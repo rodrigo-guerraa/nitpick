@@ -1,51 +1,47 @@
 # Parity with the Khronos glTF-Validator
 
-Measured 2026-12-15 against **gltf_validator 2.0.0-dev.3.10** (official win64 release) and the
-expected reports in its own repository. Issues are compared as `(code, JSON pointer or byte offset)`
-multisets, so a code reported at a different pointer counts as one miss and one extra.
+Measured 2026-12-15. Issues are compared as `(code, JSON pointer or byte offset)` multisets, so a
+code reported at a different pointer counts as one miss and one extra. A report is "identical"
+only if every issue, down to infos and hints, matches.
 
 ## Results
 
-| Corpus | Files | Crashes | Same pass/fail | Identical error lists | Identical full reports |
-|---|---:|---:|---:|---:|---:|
-| Khronos test suite, `test/base` (expected `.report.json` files) | 263 | 0 | 255 (97%) | 245 (93%) | 229 (87%) |
-| glTF-Sample-Assets, every `glTF-Binary/*.glb`, run through both tools | 127 | 0 | **127 (100%)** | **127 (100%)** | 45 (35%) |
-| Kenney asset kits, 200 random `.glb` files, run through both tools | 200 | 0 | **200 (100%)** | **200 (100%)** | — |
+| Corpus | Compared against | Files | Crashes | Same pass/fail | Identical error lists | Identical full reports |
+|---|---|---:|---:|---:|---:|---:|
+| Khronos test suite, `test/base` | expected `.report.json` files at 3.11 ([40a561d]) | 263 | 0 | **263** | **263** | **263** |
+| Khronos test suite, `test/ext` | expected `.report.json` files at 3.11 ([40a561d]) | 119 | 0 | **119** | **119** | **119** |
+| glTF-Sample-Assets, every `glTF-Binary/*.glb` | gltf_validator 2.0.0-dev.3.10 (win64 release) | 127 | 0 | **127** | **127** | 119 |
+| Kenney asset kits, 500 random `.glb` files | gltf_validator 2.0.0-dev.3.10 (win64 release) | 500 | 0 | **500** | **500** | **500** |
 
-"Full report" includes warnings, infos and hints. On real-world models every remaining
-difference is below error level.
+[40a561d]: https://github.com/KhronosGroup/glTF-Validator/tree/40a561dad1bfaee4f1adbcb3d0fb0718fdf6b200
 
-Before this alignment pass the test-suite numbers were 240 / 139 / 108: issue codes had been
-written from memory, and pointers, offsets and severities did not follow the official tool.
+CI fetches both test suites at that commit and fails unless all 382 reports are identical.
 
-## Severity
+nitpick follows 3.11, the current source. The 8 sample reports that differ from the 3.10 binary
+are all changes between 3.10 and 3.11:
+
+- **4 files** (BrainStem, CesiumMan, RiggedFigure, RiggedSimple): nitpick reports
+  `NODE_SKINNED_MESH_PARENT_TRANSFORMS` (warning). 3.11 does too: its expected report for
+  `skin/ignored_parent_transform.gltf` contains it. 3.10 did not check it.
+- **4 files** (CubeVisibility, LightVisibility, NodeVisibilityTest, TrafficCone): 3.10 lists
+  `KHR_node_visibility` and `KHR_materials_retroreflection` as `UNSUPPORTED_EXTENSION`. 3.11
+  validates both, and so does nitpick. In TrafficCone, 3.10 also calls the texture that only the
+  retroreflection extension uses unused.
+
+## What is checked
 
 Every code Khronos defines (170) takes its severity from a table generated from the validator's
 `errors.dart` ([src/codes.rs](src/codes.rs)), so a nitpick report cannot rate an issue differently.
 
-## Known differences
+Beyond the core schema, this includes the per-element data checks (unit-length NORMAL and
+TANGENT, tangent sign, COLOR range, inverse bind matrices, JOINTS/WEIGHTS influences, sparse
+indices), the skinned-node rules, image decoding (PNG chunks, JPEG frames, WebP), and the 22
+extensions Khronos 3.11 validates, KHR_animation_pointer included.
 
-On the sample models (warning and info level only):
-
-- **Extensions.** nitpick validates `KHR_mesh_quantization` and lists the others as
-  `UNSUPPORTED_EXTENSION` (info). Khronos validates 18 extensions and reports
-  `INCOMPLETE_EXTENSION_SUPPORT` for some of them. nitpick does mark textures, images and materials
-  referenced from inside extensions as used.
-- `UNUSED_MESH_TANGENT`: 51 not reported, `UNUSED_OBJECT`: 26 not reported (TEXCOORD sets and
-  textures referenced in ways nitpick does not trace yet).
-- `IMAGE_FEATURES_UNSUPPORTED` and `NODE_SKINNED_MESH_NON_ROOT`: 4 each, not implemented.
-
-From the Khronos test suite, checks nitpick does not have yet:
-
-- Vertex data checks: JOINTS/WEIGHTS influences (`ACCESSOR_JOINTS_*`, `ACCESSOR_WEIGHTS_*`), unit
-  NORMAL/TANGENT (`ACCESSOR_VECTOR3_NON_UNIT`, `ACCESSOR_INVALID_SIGN`), COLOR range
-  (`ACCESSOR_NON_CLAMPED`), inverse bind matrices (`ACCESSOR_INVALID_IBM`).
-- Skinned-node rules: `NODE_SKINNED_MESH_*`, `NODE_SKIN_NO_SCENE`, `ANIMATION_CHANNEL_TARGET_NODE_SKIN`.
-- Image decoding beyond PNG/JPEG headers: `IMAGE_DATA_INVALID`, `IMAGE_UNEXPECTED_EOS`.
-- `MULTIPLE_EXTENSIONS`, `MESH_PRIMITIVE_INDEXED_SEMANTIC_CONTINUITY`,
-  `MESH_PRIMITIVE_ACCESSOR_WITHOUT_BYTESTRIDE`, `UNUSED_MESH_WEIGHTS`, and stride checks on sparse
-  accessors.
-- The extension test suite (`test/ext`) was not run, because nitpick does not validate extensions.
+Extensions Khronos does not validate, nitpick does not validate either. Both report them as
+`UNSUPPORTED_EXTENSION`: for example `KHR_texture_basisu` (KTX2 images),
+`KHR_draco_mesh_compression` and `EXT_meshopt_compression`. Where Khronos reports
+`INCOMPLETE_EXTENSION_SUPPORT` for KHR_animation_pointer targets, nitpick reports it too.
 
 ## Observed in the official Windows build
 
@@ -58,17 +54,20 @@ external files against the model's folder either way.
 
 | | nitpick 0.1 | gltf_validator 2.0.0-dev.3.10 |
 |---|---:|---:|
-| Windows binary | 573 KB | 5.5 MB |
+| Windows binary | 678 KB | 5.5 MB |
+| WASM build | 380 KB (140 KB gzipped) | — |
 | Runtime dependencies | none | none (Dart AOT) |
 
-Speed: nitpick is 11–25× faster than gltf_validator when both validate the same folder. See
+Speed: nitpick is 10–27× faster than gltf_validator when both validate the same folder. See
 [SPEED.md](SPEED.md).
 
 ## Reproduce
 
 ```
+python3 -I scripts/parity.py <nitpick> <glTF-Validator>/test/base base.json --require-exact
+python3 -I scripts/parity.py <nitpick> <glTF-Validator>/test/ext ext.json --require-exact
 gltf_validator -c unlimited.yaml <models dir>     # unlimited.yaml: "max-issues: 0"
-python -I parity.py <nitpick.exe> <models dir> out.json
+python3 -I scripts/parity.py <nitpick> <models dir> out.json
 ```
 
-`parity.py` runs nitpick on every `<file>.report.json` found and compares the two reports.
+`parity.py` runs nitpick on every `<file>.report.json` it finds and compares the two reports.

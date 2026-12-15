@@ -125,18 +125,20 @@ pub fn parse<'d>(d: &'d [u8], sink: &mut Sink) -> Option<Glb<'d>> {
                     sink.error(
                         "GLB_EMPTY_CHUNK",
                         at.clone(),
-                        "Chunk (JSON) cannot have zero length.",
+                        "Chunk (0x4e4f534a) cannot have zero length.",
                     );
                 }
                 if seen_json {
                     sink.error(
                         "GLB_DUPLICATE_CHUNK",
                         at,
-                        "Chunk of type JSON has already been used.",
+                        "Chunk of type 0x4e4f534a has already been used.",
                     );
                 } else {
                     seen_json = true;
-                    json = (chunk_len > 0).then_some(body);
+                    // Khronos streams chunks: an empty JSON chunk reaches its parser (and gives
+                    // INVALID_JSON) only when more bytes follow it in the file.
+                    json = (chunk_len > 0 || end < len).then_some(body);
                 }
             }
             CHUNK_BIN => {
@@ -151,7 +153,7 @@ pub fn parse<'d>(d: &'d [u8], sink: &mut Sink) -> Option<Glb<'d>> {
                     sink.error(
                         "GLB_DUPLICATE_CHUNK",
                         at,
-                        "Chunk of type BIN has already been used.",
+                        "Chunk of type 0x004e4942 has already been used.",
                     );
                 } else if index > 1 {
                     sink.error(
@@ -159,6 +161,9 @@ pub fn parse<'d>(d: &'d [u8], sink: &mut Sink) -> Option<Glb<'d>> {
                         at,
                         "BIN chunk must be the second chunk.",
                     );
+                    // Khronos still uses the data of a misplaced BIN chunk.
+                    seen_bin = true;
+                    bin = (chunk_len > 0).then_some(body);
                 } else {
                     seen_bin = true;
                     bin = (chunk_len > 0).then_some(body);

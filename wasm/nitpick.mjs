@@ -6,10 +6,13 @@ import { resolve } from "node:path";
 export async function load(wasmPath) {
   const { instance } = await WebAssembly.instantiate(readFileSync(wasmPath), {});
   const x = instance.exports;
-  return (bytes) => {
+  // Pass the file name when there is one: like Khronos, a .glb is read as GLB and a .gltf as
+  // JSON whatever the bytes say. Without a name the format is guessed from the first bytes.
+  return (bytes, name) => {
+    const glb = name === undefined ? -1 : /\.glb$/i.test(name) ? 1 : 0;
     const ptr = x.nitpick_alloc(bytes.length);
     new Uint8Array(x.memory.buffer, ptr, bytes.length).set(bytes);
-    const len = x.nitpick_validate(ptr, bytes.length);
+    const len = x.nitpick_validate(ptr, bytes.length, glb);
     x.nitpick_free(ptr, bytes.length);
     // Read the report only after validating: memory.buffer may have grown and been replaced.
     const out = new Uint8Array(x.memory.buffer, x.nitpick_report_ptr(), len);
@@ -25,5 +28,5 @@ if (process.argv[1] && import.meta.filename === resolve(process.argv[1])) {
     process.exit(2);
   }
   const validate = await load(wasm);
-  for (const f of files) console.log(JSON.stringify(validate(readFileSync(f))));
+  for (const f of files) console.log(JSON.stringify(validate(readFileSync(f), f)));
 }

@@ -3,6 +3,7 @@
 //! -> scenes -> animations, then extension declarations and unused objects.
 
 use crate::data::*;
+use crate::image;
 use crate::json::Value;
 use crate::report::{Info, Optional, Req, Required, Sink};
 use crate::uri::{self, Uri};
@@ -135,11 +136,6 @@ enum Usage {
     Other,
 }
 
-const KNOWN_EXTENSIONS: [&str; 3] = [
-    "KHR_mesh_quantization",
-    "KHR_texture_basisu",
-    "EXT_texture_webp",
-];
 
 const IDENTITY: [f64; 16] = [
     1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
@@ -199,6 +195,19 @@ fn semantic(name: &str) -> Option<(&str, Option<usize>)> {
     }
 }
 
+/// Position of a string in a root-level string array.
+fn items_index(root: &Value, key: &str, want: &str) -> Option<usize> {
+    root.get(key)?.as_array()?.iter().position(|v| v.as_str() == Some(want))
+}
+
+/// A primitive's morph targets if Khronos would accept the list: every element a non-empty object.
+fn valid_targets<'a>(prim: &'a Value<'a>) -> Option<&'a [Value<'a>]> {
+    let list = prim.get("targets")?.as_array()?;
+    list.iter()
+        .all(|t| t.as_object().is_some_and(|o| !o.is_empty()))
+        .then_some(list)
+}
+
 /// Allowed accessor formats per attribute semantic, with and without KHR_mesh_quantization.
 fn attribute_format_ok(sem: &str, a: &Accessor, quantized: bool) -> bool {
     let (ct, ty, norm) = (a.ct, a.ty, a.normalized);
@@ -233,6 +242,11 @@ fn describe(a: &Accessor) -> String {
     )
 }
 
+mod ext;
+mod skinning;
+mod vertex;
+use vertex::{Check, ElemCheck};
+
 pub(crate) struct Ctx<'r, 'd> {
     root: &'r Value<'d>,
     pub sink: Sink,
@@ -260,6 +274,13 @@ pub(crate) struct Ctx<'r, 'd> {
     children: Vec<Vec<usize>>,
     ext_used: Vec<String>,
     quantized: bool,
+    /// Element checks scheduled while reading the JSON, run at the end (see `vertex`).
+    elem_checks: Vec<ElemCheck>,
+    /// Vertex accessors seen per buffer view without byteStride, in first-use order.
+    view_accessors: Vec<Vec<usize>>,
+    root_ext: ext::RootExt,
+    /// Declared mimeType, else the detected one, per image.
+    image_mime: Vec<Option<&'static str>>,
 }
 
 impl<'r, 'd> Ctx<'r, 'd> {
@@ -277,6 +298,10 @@ impl<'r, 'd> Ctx<'r, 'd> {
             views: Vec::new(),
             view_usage: Vec::new(),
             index_cache: Default::default(),
+            elem_checks: Vec::new(),
+            view_accessors: Vec::new(),
+            root_ext: ext::RootExt::default(),
+            image_mime: Vec::new(),
             accessors: Vec::new(),
             material_uvs: Vec::new(),
             material_tangent: Vec::new(),
@@ -330,9 +355,16 @@ impl<'r, 'd> Ctx<'r, 'd> {
         }
         self.node_empty(&joints);
         self.scenes();
+        self.skinned_nodes();
         self.animations();
         self.walk_extensions(root, "");
+        // Data checks run last, as in the Khronos validator.
+        self.sparse_data();
+        self.element_checks();
+        self.influences();
+        self.unused_mesh_weights();
         self.unused();
+        self.unused_root_extensions();
         self.info.material_count = self.len[Materials as usize];
         self.info.animation_count = self.len[Animations as usize];
         self.info.has_textures = self.len[Textures as usize] > 0;
@@ -476,7 +508,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
         mime_code: &'static str,
     ) -> Option<(Vec<u8>, bool)> {
         let parsed = uri::classify(u);
-        if self.is_glb && !matches!(parsed, Uri::Invalid) {
+        if self.is_glb {
             self.sink
                 .info("URI_GLB", ptr, "URI is used in GLB container.");
         }
@@ -491,7 +523,8 @@ impl<'r, 'd> Ctx<'r, 'd> {
                     self.sink
                         .warn("DATA_URI_GLB", ptr, "Data URI is used in GLB container.");
                 }
-                if !mimes.iter().any(|m| m.eq_ignore_ascii_case(mime)) {
+                // Images pass no list: Khronos checks their data URIs by content instead.
+                if !mimes.is_empty() && !mimes.iter().any(|m| m.eq_ignore_ascii_case(mime)) {
                     self.sink.error(
                         mime_code,
                         ptr,
@@ -620,7 +653,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
                         format!("Invalid extension name format '{s}'."),
                     );
                 }
-                if !KNOWN_EXTENSIONS.contains(&s) {
+                if !ext::SUPPORTED.contains(&s) {
                     self.sink.info(
                         "UNSUPPORTED_EXTENSION",
                         p,
@@ -630,10 +663,23 @@ impl<'r, 'd> Ctx<'r, 'd> {
                 used.push(s.to_string());
             }
         }
-        let mut required = Vec::new();
+        let mut required: Vec<String> = Vec::new();
+        if root.get("extensionsRequired").is_some() && root.get("extensionsUsed").is_none() {
+            self.sink.error(
+                "UNSATISFIED_DEPENDENCY",
+                "/extensionsRequired",
+                "Dependency failed. 'extensionsUsed' must be defined.",
+            );
+        }
         if let Some(items) = self.sink.array(root, "", "extensionsRequired", Optional) {
             for (i, it) in items.iter().enumerate() {
                 let p = format!("/extensionsRequired/{i}");
+                if let Some(s) = it.as_str()
+                    && required.iter().any(|r| r == s)
+                {
+                    self.sink.error("DUPLICATE_ELEMENTS", p, "Duplicate element.");
+                    continue;
+                }
                 match it.as_str() {
                     Some(s) if !used.iter().any(|u| u == s) => self.sink.error(
                         "UNUSED_EXTENSION_REQUIRED",
@@ -649,10 +695,22 @@ impl<'r, 'd> Ctx<'r, 'd> {
                 }
             }
         }
+        // KHR_mesh_quantization changes what a file means, so it must also be required.
+        if let Some(i) = used.iter().position(|u| u == "KHR_mesh_quantization")
+            && !required.iter().any(|r| r == "KHR_mesh_quantization")
+        {
+            let at = items_index(root, "extensionsUsed", "KHR_mesh_quantization").unwrap_or(i);
+            self.sink.error(
+                "NON_REQUIRED_EXTENSION",
+                format!("/extensionsUsed/{at}"),
+                "Extension 'KHR_mesh_quantization' cannot be optional.",
+            );
+        }
         self.quantized = used.iter().any(|u| u == "KHR_mesh_quantization");
         self.info.extensions_used = used.clone();
         self.info.extensions_required = required;
         self.ext_used = used;
+        self.root_extensions();
     }
 
     /// Every `extensions` object anywhere must only name extensions listed in `extensionsUsed`.
@@ -662,12 +720,14 @@ impl<'r, 'd> Ctx<'r, 'd> {
         if !ptr.is_empty() {
             path.push(Seg::Raw(ptr));
         }
-        self.walk(v, &mut path, false);
+        self.walk(v, &mut path);
     }
 
     /// The path is a stack of borrowed segments; it is only turned into a string when an
     /// issue is reported, so walking a 12 MB document allocates nothing per key.
-    fn walk<'v>(&mut self, v: &'v Value<'v>, path: &mut Vec<Seg<'v>>, in_ext: bool) {
+    /// Like Khronos, the walk does not enter extensions it cannot read (unknown or not in
+    /// `extensionsUsed`); their contents are opaque.
+    fn walk<'v>(&mut self, v: &'v Value<'v>, path: &mut Vec<Seg<'v>>) {
         match v {
             Value::Object(members) => {
                 for (k, child) in members.iter() {
@@ -675,11 +735,13 @@ impl<'r, 'd> Ctx<'r, 'd> {
                         continue;
                     }
                     if k == "extensions" {
-                        for (name, ext) in child.as_object().unwrap_or(&[]) {
+                        let exts = child.as_object().unwrap_or(&[]);
+                        let base = render(path);
+                        for (name, ext) in exts {
                             let bad_type = ext.as_object().is_none();
                             let undeclared = !self.ext_used.iter().any(|u| u == name);
                             if bad_type || undeclared {
-                                let ep = format!("{}/extensions/{}", render(path), crate::report::esc(name));
+                                let ep = format!("{base}/extensions/{}", crate::report::esc(name));
                                 if bad_type {
                                     self.sink.error(
                                         "TYPE_MISMATCH",
@@ -692,25 +754,22 @@ impl<'r, 'd> Ctx<'r, 'd> {
                                 }
                             }
                         }
+                        self.ext_placement(ext::ext_kind(path), exts, &format!("{base}/extensions"));
+                        path.push(Seg::Key(k));
+                        for (name, ext) in exts {
+                            if self.loaded(name) && matches!(ext, Value::Object(_)) {
+                                path.push(Seg::Key(name));
+                                self.walk(ext, path);
+                                path.pop();
+                            }
+                        }
+                        path.pop();
+                        continue;
                     }
                     if matches!(child, Value::Object(_) | Value::Array(_)) {
                         path.push(Seg::Key(k));
-                        self.walk(child, path, in_ext || k == "extensions");
+                        self.walk(child, path);
                         path.pop();
-                    } else if in_ext && let Some(n) = child.as_uint().map(|n| n as usize) {
-                        // Inside an extension, nitpick does not validate the extension itself, but
-                        // it follows the usual reference names so referenced objects count as used.
-                        let coll = match k.as_ref() {
-                            "source" if render(path).starts_with("/textures/") => Some(Images),
-                            "material" => Some(Materials),
-                            "index" if matches!(path.last(), Some(Seg::Key(p)) if p.ends_with("Texture")) => Some(Textures),
-                            _ => None,
-                        };
-                        if let Some(c) = coll
-                            && n < self.len[c as usize]
-                        {
-                            self.used[c as usize][n] = true;
-                        }
                     }
                 }
             }
@@ -718,7 +777,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
                 for (i, child) in items.iter().enumerate() {
                     if matches!(child, Value::Object(_) | Value::Array(_)) {
                         path.push(Seg::Idx(i));
-                        self.walk(child, path, in_ext);
+                        self.walk(child, path);
                         path.pop();
                     }
                 }
@@ -980,7 +1039,9 @@ impl<'r, 'd> Ctx<'r, 'd> {
                         join(&p, "byteOffset"),
                         format!("Offset {off} is not a multiple of componentType length {cs}."),
                     );
-                } else if !(view.offset + off).is_multiple_of(cs) {
+                }
+                // Checked separately, as Khronos does: both can be reported for one accessor.
+                if !(view.offset + off).is_multiple_of(cs) {
                     self.sink.error(
                         "ACCESSOR_TOTAL_OFFSET_ALIGNMENT",
                         p.clone(),
@@ -1048,6 +1109,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
             {
                 if let Some(b) = self.idx(ix, &ip, "bufferView", BufferViews, Required) {
                     self.use_view_direct(b, Usage::Other, &format!("{}/bufferView", ip));
+                    self.sparse_stride(b, &ip);
                 }
                 self.sink.uint(ix, &ip, "byteOffset", Optional);
                 self.sink.uint_in(
@@ -1064,9 +1126,17 @@ impl<'r, 'd> Ctx<'r, 'd> {
             if self.sink.props(vals, &vp, &["bufferView", "byteOffset"]) {
                 if let Some(b) = self.idx(vals, &vp, "bufferView", BufferViews, Required) {
                     self.use_view_direct(b, Usage::Other, &format!("{}/bufferView", vp));
+                    self.sparse_stride(b, &vp);
                 }
                 self.sink.uint(vals, &vp, "byteOffset", Optional);
             }
+        }
+    }
+
+    /// Sparse indices and values are tightly packed: their buffer views cannot have a stride.
+    fn sparse_stride(&mut self, bv: usize, ptr: &str) {
+        if self.views.get(bv).and_then(Option::as_ref).is_some_and(|v| v.stride.is_some()) {
+            self.sink.error("BUFFER_VIEW_INVALID_BYTE_STRIDE", join(ptr, "bufferView"), "Only buffer views with raw vertex data can have byteStride.");
         }
     }
 
@@ -1180,14 +1250,12 @@ impl<'r, 'd> Ctx<'r, 'd> {
 
     fn images(&mut self, resolver: &mut dyn Resolver) {
         let root = self.root;
-        let mut mimes = vec!["image/png", "image/jpeg"];
-        if self.ext_used.iter().any(|e| e == "KHR_texture_basisu") {
-            mimes.push("image/ktx2");
-        }
-        if self.ext_used.iter().any(|e| e == "EXT_texture_webp") {
+        let mut mimes = vec!["image/jpeg", "image/png"];
+        if self.loaded("EXT_texture_webp") {
             mimes.push("image/webp");
         }
-        for (_, im, p) in items(root, Images) {
+        self.image_mime = vec![None; self.len[Images as usize]];
+        for (ii, im, p) in items(root, Images) {
             if !self
                 .sink
                 .props(im, &p, &["uri", "mimeType", "bufferView", "name"])
@@ -1210,7 +1278,9 @@ impl<'r, 'd> Ctx<'r, 'd> {
                     "bufferView.byteStride must not be defined for buffer views used by images.",
                 );
             }
-            let mut mime = self.sink.string(im, &p, "mimeType", Optional);
+            let mime = self.sink.string(im, &p, "mimeType", Optional);
+            const KNOWN: [&str; 4] = ["image/jpeg", "image/png", "image/webp", "image/ktx2"];
+            self.image_mime[ii] = mime.and_then(|m| KNOWN.iter().find(|k| **k == m).copied());
             if let Some(m) = mime
                 && !mimes.contains(&m)
             {
@@ -1234,60 +1304,77 @@ impl<'r, 'd> Ctx<'r, 'd> {
                     "Dependency failed. 'mimeType' must be defined.",
                 );
             }
-            // Only the header bytes matter, so a GLB-stored image is sniffed in place, never copied.
-            let header = if let Some(b) = bv {
+            // Like Khronos, an image with extensions is left to them and not fetched.
+            let has_ext = im.get("extensions").and_then(Value::as_object).is_some_and(|e| !e.is_empty());
+            // Only the header bytes matter, so a GLB-stored image is read in place, never copied.
+            let (decoded, mime_ptr) = if has_ext {
+                continue;
+            } else if let Some(u) = uri {
+                let up = join(&p, "uri");
+                let declared = match uri::classify(u) {
+                    Uri::Data { mime: m, .. } => Some(m.to_ascii_lowercase()),
+                    _ => None,
+                };
+                let Some((bytes, _)) = self.load_uri(u, &up, resolver, &[], "") else { continue };
+                if let Some(d) = declared
+                    && image::detect(&bytes) != Some(d.as_str())
+                {
+                    self.sink.error(
+                        "INVALID_URI",
+                        up,
+                        format!("Invalid URI '{u}'. Parser output:\nThe declared mediatype does not match the embedded content."),
+                    );
+                    continue;
+                }
+                (image::decode(&bytes), up)
+            } else if let Some(b) = bv {
                 let slice = self.views[b].as_ref().and_then(|v| {
                     let buf = self.buffers.get(v.buffer)?.as_deref()?;
                     buf.get(v.offset..v.offset.checked_add(v.length)?)
                 });
-                slice.map(uri::sniff_image)
-            } else if let Some(u) = uri {
-                if let Uri::Data { mime: m, .. } = uri::classify(u) {
-                    mime = mime.or(Some(m)).filter(|_| m.starts_with("image/"));
-                }
-                self.load_uri(
-                    u,
-                    &join(&p, "uri"),
-                    resolver,
-                    &mimes,
-                    "IMAGE_MIME_TYPE_INVALID",
-                )
-                .map(|(b, _)| uri::sniff_image(&b))
+                let Some(slice) = slice else { continue };
+                (image::decode(slice), join(&p, "bufferView"))
             } else {
-                None
+                continue;
             };
-            let Some(header) = header else { continue };
-            match header {
-                None => {
-                    if mime.is_none_or(|m| m == "image/png" || m == "image/jpeg") {
-                        self.sink.warn(
-                            "IMAGE_UNRECOGNIZED_FORMAT",
-                            p.clone(),
-                            "Image format not recognized.",
-                        );
-                    }
+            match decoded {
+                Err(image::Error::Unrecognized) => {
+                    self.sink.warn("IMAGE_UNRECOGNIZED_FORMAT", p.clone(), "Image format not recognized.");
                 }
-                Some(h) => {
+                Err(image::Error::Eos) => {
+                    self.sink.error("IMAGE_UNEXPECTED_EOS", p.clone(), "Unexpected end of image stream.");
+                }
+                Err(image::Error::Invalid(why)) => {
+                    self.sink.error("IMAGE_DATA_INVALID", p.clone(), format!("Image data is invalid. {why}"));
+                }
+                Ok(h) => {
+                    if self.image_mime[ii].is_none() && mime.is_none() {
+                        self.image_mime[ii] = Some(h.mime);
+                    }
+                    if !mimes.contains(&h.mime) {
+                        self.sink.error("IMAGE_NON_ENABLED_MIME_TYPE", p.clone(), format!("'{}' MIME type requires an extension.", h.mime));
+                    }
                     if let Some(m) = mime
                         && m != h.mime
                     {
                         self.sink.warn(
-                                "IMAGE_MIME_TYPE_INVALID",
-                                p.clone(),
-                                format!("Recognized image format '{}' does not match declared image format '{m}'.", h.mime),
-                            );
+                            "IMAGE_MIME_TYPE_INVALID",
+                            mime_ptr,
+                            format!("Recognized image format '{}' does not match declared image format '{m}'.", h.mime),
+                        );
                     }
-                    if h.width > 0
-                        && h.height > 0
-                        && (!h.width.is_power_of_two() || !h.height.is_power_of_two())
-                    {
+                    if !h.width.is_power_of_two() || !h.height.is_power_of_two() {
                         self.sink.info(
                             "IMAGE_NPOT_DIMENSIONS",
                             p.clone(),
-                            format!(
-                                "Image has non-power-of-two dimensions: {}x{}.",
-                                h.width, h.height
-                            ),
+                            format!("Image has non-power-of-two dimensions: {}x{}.", h.width, h.height),
+                        );
+                    }
+                    if h.unsupported_features {
+                        self.sink.warn(
+                            "IMAGE_FEATURES_UNSUPPORTED",
+                            p.clone(),
+                            "Image contains unsupported features like non-default colorspace information, non-square pixels, or animation.",
                         );
                     }
                 }
@@ -1303,37 +1390,25 @@ impl<'r, 'd> Ctx<'r, 'd> {
             }
             self.sink.string(t, &p, "name", Optional);
             self.idx(t, &p, "sampler", Samplers, Optional);
-            self.idx(t, &p, "source", Images, Optional);
+            let mime_of = |c: &Self, i: usize| c.image_mime.get(i).copied().flatten();
+            if let Some(src) = self.idx(t, &p, "source", Images, Optional)
+                && let Some(m) = mime_of(self, src)
+                && !matches!(m, "image/jpeg" | "image/png")
+            {
+                self.sink.error("TEXTURE_INVALID_IMAGE_MIME_TYPE", join(&p, "source"), format!("Invalid MIME type '{m}' for the texture source. Valid MIME types are ('image/jpeg', 'image/png')."));
+            }
+            if let Some(src) = self.texture_extensions(t, &p)
+                && let Some(m) = mime_of(self, src)
+                && m != "image/webp"
+            {
+                self.sink.error("TEXTURE_INVALID_IMAGE_MIME_TYPE", format!("{p}/extensions/EXT_texture_webp/source"), format!("Invalid MIME type '{m}' for the texture source. Valid MIME types are ('image/webp')."));
+            }
         }
     }
 
-    /// A textureInfo; returns how many TEXCOORD sets it needs (texCoord + 1), 0 if absent.
-    fn texture_info(
-        &mut self,
-        o: &Value,
-        ptr: &str,
-        key: &str,
-        extra: Option<&str>,
-    ) -> Option<(String, usize)> {
-        let t = self.sink.field(o, ptr, key, Optional)?;
-        let tp = format!("{ptr}/{key}");
-        let mut allowed = vec!["index", "texCoord"];
-        allowed.extend(extra);
-        if !self.sink.props(t, &tp, &allowed) {
-            return None;
-        }
-        self.idx(t, &tp, "index", Textures, Required);
-        match extra {
-            Some("scale") => {
-                self.sink.num(t, &tp, "scale", Optional);
-            }
-            Some("strength") => {
-                self.sink.num_range(t, &tp, "strength", 0.0, 1.0);
-            }
-            _ => {}
-        }
-        let tc = self.sink.uint(t, &tp, "texCoord", Optional).unwrap_or(0) as usize;
-        Some((tp, tc))
+    /// A textureInfo; returns its texture-coordinate bindings (see `texture_ref`).
+    fn texture_info(&mut self, o: &Value, ptr: &str, key: &str, extra: Option<&str>) -> Vec<(String, usize)> {
+        self.texture_ref(o, ptr, key, extra)
     }
 
     fn unit_factors(&mut self, o: &Value, ptr: &str, key: &str, n: usize) {
@@ -1412,25 +1487,11 @@ impl<'r, 'd> Ctx<'r, 'd> {
                 }
             }
             self.sink.boolean(m, &p, "doubleSided");
-            // Texture bindings inside material extensions (clearcoat, sheen, ...) also need UVs.
-            let mut needs_tangent = m.get("normalTexture").is_some();
-            if let Some(exts) = m.get("extensions").and_then(Value::as_object) {
-                for (name, ext) in exts {
-                    if name == "KHR_materials_anisotropy" {
-                        needs_tangent = true;
-                    }
-                    for (key, t) in ext.as_object().unwrap_or(&[]) {
-                        if key.ends_with("Texture") && t.as_object().is_some() {
-                            if key == "clearcoatNormalTexture" {
-                                needs_tangent = true;
-                            }
-                            let tc =
-                                t.get("texCoord").and_then(Value::as_uint).unwrap_or(0) as usize;
-                            uvs.push((format!("{p}/extensions/{name}/{key}"), tc));
-                        }
-                    }
-                }
-            }
+            // Texture bindings inside known material extensions (clearcoat, sheen, ...) also
+            // need UVs; unknown extensions are not read, as in Khronos.
+            let mx = self.material_extensions(m, &p);
+            uvs.extend(mx.uvs);
+            let needs_tangent = m.get("normalTexture").is_some_and(|t| t.as_object().is_some()) || mx.needs_tangent;
             self.material_tangent
                 .push((needs_tangent, m.get("normalTexture").is_some()));
             self.material_uvs.push(uvs);
@@ -1449,17 +1510,29 @@ impl<'r, 'd> Ctx<'r, 'd> {
             }
             self.sink.string(m, &p, "name", Optional);
             let weights = self.sink.num_array(m, &p, "weights", Optional, None);
-            let prims = self
+            let mut prims = self
                 .sink
                 .array(m, &p, "primitives", Required)
                 .unwrap_or(&[]);
+            // Like Khronos: one non-object element voids the whole list.
+            let mut bad = false;
+            for v in prims {
+                if v.as_object().is_none() {
+                    self.sink.error(
+                        "ARRAY_TYPE_MISMATCH",
+                        join(&p, "primitives"),
+                        format!("Type mismatch. Array element {} is not a 'object'.", v.type_name()),
+                    );
+                    bad = true;
+                }
+            }
+            if bad {
+                prims = &[];
+            }
             let mut first_targets = None;
             for (pi, prim) in prims.iter().enumerate() {
                 let pp = join_idx(&join(&p, "primitives"), pi);
-                let targets = prim
-                    .get("targets")
-                    .and_then(Value::as_array)
-                    .map_or(0, <[_]>::len);
+                let targets = valid_targets(prim).map_or(0, <[_]>::len);
                 match first_targets {
                     None => first_targets = Some(targets),
                     Some(t) if t != targets => self.sink.error(
@@ -1517,6 +1590,8 @@ impl<'r, 'd> Ctx<'r, 'd> {
                 ap,
                 "Type mismatch. Property value is not an 'object'.",
             );
+            // Khronos still type-checks `targets` on its own.
+            self.sink.array(prim, pp, "targets", Optional);
             return None;
         };
         if members.is_empty() {
@@ -1526,7 +1601,6 @@ impl<'r, 'd> Ctx<'r, 'd> {
         let mut vertex_count: Option<usize> = None;
         let (mut has_position, mut has_normal, mut has_tangent) = (false, false, false);
         let (mut uv_sets, mut joint_sets, mut weight_sets) = (Vec::new(), Vec::new(), Vec::new());
-        let mut weights_0 = None;
         let mut base_counts: Vec<(&str, usize)> = Vec::new();
         for (name, val) in members {
             let p = format!("{ap}/{}", crate::report::esc(name));
@@ -1564,12 +1638,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
                 ("TANGENT", _) => has_tangent = true,
                 ("TEXCOORD", Some(s)) => uv_sets.push(s),
                 ("JOINTS", Some(s)) => joint_sets.push(s),
-                ("WEIGHTS", Some(s)) => {
-                    weight_sets.push(s);
-                    if s == 0 {
-                        weights_0 = Some(ai);
-                    }
-                }
+                ("WEIGHTS", Some(s)) => weight_sets.push(s),
                 _ => {}
             }
             let Some(a) = self.accessor(ai) else { continue };
@@ -1590,6 +1659,17 @@ impl<'r, 'd> Ctx<'r, 'd> {
                         describe(&a)
                     ),
                 );
+            } else {
+                // Valid format: schedule the per-element checks for this use of the accessor.
+                let kind = match (sem.0, name.as_ref()) {
+                    ("NORMAL", _) => Some(Check::Normal),
+                    ("TANGENT", _) => Some(Check::Tangent),
+                    (_, "COLOR_0") if a.ct == FLOAT => Some(Check::Color),
+                    _ => None,
+                };
+                if let Some(kind) = kind {
+                    self.elem_checks.push(ElemCheck { acc: ai, kind, ptr: p.clone() });
+                }
             }
             if sem.0 == "POSITION" && (a.min.is_none() || a.max.is_none()) {
                 self.sink.error(
@@ -1619,8 +1699,9 @@ impl<'r, 'd> Ctx<'r, 'd> {
                 ),
                 _ => {}
             }
+            self.shared_view(ai, &a, &p);
         }
-        if !has_position {
+        if !has_position && !members.is_empty() {
             self.sink.warn(
                 "MESH_PRIMITIVE_NO_POSITION",
                 ap.clone(),
@@ -1634,13 +1715,34 @@ impl<'r, 'd> Ctx<'r, 'd> {
                 "TANGENT attribute without NORMAL found.",
             );
         }
-        joint_sets.sort_unstable();
-        weight_sets.sort_unstable();
-        if joint_sets != weight_sets {
+        // Indexed semantics must be numbered from 0 without gaps (counted by name, whether or
+        // not the reference resolves); a set with gaps is ignored from here on.
+        let mut set_count = |base: &str| {
+            let (mut n, mut max) = (0usize, -1i64);
+            for (name, _) in members {
+                if let Some((b, Some(s))) = semantic(name)
+                    && b == base
+                {
+                    n += 1;
+                    max = max.max(s as i64);
+                }
+            }
+            if max + 1 != n as i64 {
+                self.sink.error("MESH_PRIMITIVE_INDEXED_SEMANTIC_CONTINUITY", ap.clone(), format!("Indices for indexed attribute semantic '{base}' must start with 0 and be continuous. Total expected indices: {}, total provided indices: {n}.", max + 1));
+                0
+            } else {
+                n
+            }
+        };
+        set_count("COLOR");
+        let joints_n = set_count("JOINTS");
+        let weights_n = set_count("WEIGHTS");
+        set_count("TEXCOORD");
+        if joints_n != weights_n {
             self.sink.error(
                 "MESH_PRIMITIVE_JOINTS_WEIGHTS_MISMATCH",
                 ap.clone(),
-                "Number of JOINTS attribute semantics does not match the number of WEIGHTS.",
+                format!("Number of JOINTS attribute semantics ({joints_n}) does not match the number of WEIGHTS ({weights_n})."),
             );
         }
         uv_sets.sort_unstable();
@@ -1685,17 +1787,13 @@ impl<'r, 'd> Ctx<'r, 'd> {
                 }
             }
         }
+        self.primitive_variants(prim, pp, contiguous_uvs, &mut used_uvs);
         for (k, _) in used_uvs.iter().enumerate().filter(|(_, u)| !**u) {
             self.sink.info(
                 "UNUSED_OBJECT",
                 format!("{ap}/TEXCOORD_{k}"),
                 "This object may be unused.",
             );
-        }
-        if let (Some(wi), Some(_)) = (weights_0, vertex_count)
-            && weight_sets.len() == 1
-        {
-            self.check_weights(wi);
         }
 
         let mut elements = vertex_count;
@@ -1731,17 +1829,25 @@ impl<'r, 'd> Ctx<'r, 'd> {
 
         let mut targets = 0;
         if let Some(list) = self.sink.array(prim, pp, "targets", Optional) {
+            // Like Khronos: a non-object or empty target voids the whole list.
+            let mut bad = false;
+            for (t, tv) in list.iter().enumerate() {
+                match tv.as_object() {
+                    None => self.sink.error(
+                        "ARRAY_TYPE_MISMATCH",
+                        join(pp, "targets"),
+                        format!("Type mismatch. Array element {} is not a 'object'.", tv.type_name()),
+                    ),
+                    Some([]) => self.sink.error("EMPTY_ENTITY", join_idx(&join(pp, "targets"), t), "Entity cannot be empty."),
+                    Some(_) => continue,
+                }
+                bad = true;
+            }
+            let list = if bad { &[][..] } else { list };
             targets = list.len();
             for (t, tv) in list.iter().enumerate() {
                 let tp = join_idx(&join(pp, "targets"), t);
-                let Some(members) = tv.as_object() else {
-                    self.sink.error(
-                        "TYPE_MISMATCH",
-                        tp,
-                        "Type mismatch. Array element is not an 'object'.",
-                    );
-                    continue;
-                };
+                let Some(members) = tv.as_object() else { continue };
                 for (k, val) in members {
                     let kp = format!("{tp}/{}", crate::report::esc(k));
                     let custom = k.starts_with('_');
@@ -1773,6 +1879,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
                     };
                     let Some(a) = self.accessor(ai) else { continue };
                     self.use_view(ai, Usage::Vertex, &kp);
+                    self.shared_view(ai, &a, &kp);
                     if k == "POSITION" && (a.min.is_none() || a.max.is_none()) {
                         self.sink.error(
                             "MESH_PRIMITIVE_POSITION_ACCESSOR_WITHOUT_BOUNDS",
@@ -1814,6 +1921,28 @@ impl<'r, 'd> Ctx<'r, 'd> {
             }
         }
         Some((!joint_sets.is_empty() && !weight_sets.is_empty(), targets))
+    }
+
+    /// Two different vertex accessors in one buffer view need an explicit byteStride.
+    fn shared_view(&mut self, ai: usize, a: &Accessor, ptr: &str) {
+        let Some(b) = a.buffer_view else { return };
+        if self.views.get(b).and_then(Option::as_ref).is_none_or(|v| v.stride.is_some()) {
+            return;
+        }
+        if self.view_accessors.len() <= b {
+            self.view_accessors.resize(b + 1, Vec::new());
+        }
+        let set = &mut self.view_accessors[b];
+        if !set.contains(&ai) {
+            set.push(ai);
+            if set.len() > 1 {
+                self.sink.error(
+                    "MESH_PRIMITIVE_ACCESSOR_WITHOUT_BYTESTRIDE",
+                    ptr,
+                    "bufferView.byteStride must be defined when two or more accessors use the same buffer view.",
+                );
+            }
+        }
     }
 
     /// Checks an indices accessor; returns its element count.
@@ -1912,49 +2041,6 @@ impl<'r, 'd> Ctx<'r, 'd> {
             }
         }
         Some(a.count)
-    }
-
-    /// WEIGHTS_0 rows should sum to 1 and never be negative (single weight set only).
-    fn check_weights(&mut self, wi: usize) {
-        let stats = self.view(wi).map(|v| {
-            let tolerance = if v.layout.ct == FLOAT {
-                2e-3
-            } else {
-                1.0 / 255.0
-            };
-            let (mut bad, mut first, mut negative) = (0usize, None, 0usize);
-            for (e, w) in v.elements().enumerate() {
-                let sum: f64 = w[..4].iter().sum();
-                if w[..4].iter().any(|x| *x < 0.0) {
-                    negative += 1;
-                }
-                if (sum - 1.0).abs() > tolerance {
-                    bad += 1;
-                    first.get_or_insert((e, sum));
-                }
-            }
-            (bad, first, negative)
-        });
-        let Some((bad, first, negative)) = stats else {
-            return;
-        };
-        let p = format!("/accessors/{wi}");
-        if let Some((e, sum)) = first {
-            self.sink.warn(
-                "ACCESSOR_WEIGHTS_NON_NORMALIZED",
-                p.clone(),
-                format!(
-                    "{bad} vertex weight row(s) do not sum to 1 (first: element {e}, sum {sum:.4})."
-                ),
-            );
-        }
-        if negative > 0 {
-            self.sink.error(
-                "ACCESSOR_INVALID_SIGN",
-                p,
-                format!("{negative} vertex weight row(s) contain negative weights."),
-            );
-        }
     }
 
     // ---- cameras, nodes, skins, scenes ----------------------------------------------------
@@ -2096,6 +2182,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
                 continue;
             }
             self.sink.string(nd, &p, "name", Optional);
+            self.node_extensions(nd, &p);
             self.idx(nd, &p, "camera", Cameras, Optional);
             let children = self.idx_array(nd, &p, "children", Nodes, Optional);
             let skin = self.idx(nd, &p, "skin", Skins, Optional);
@@ -2258,7 +2345,8 @@ impl<'r, 'd> Ctx<'r, 'd> {
                     .and_then(Value::as_uint)
                     .is_some_and(|n| (n as usize) < self.len[c as usize])
             };
-            let has_children = !self.children.get(i).is_none_or(Vec::is_empty);
+            // Like Khronos: a non-empty `children` array counts, even if no child resolves.
+            let has_children = nd.get("children").and_then(Value::as_array).is_some_and(|c| !c.is_empty());
             let has_extras = !matches!(nd.get("extras"), None | Some(Value::Null));
             if !has_children
                 && !resolves("mesh", Meshes)
@@ -2306,7 +2394,15 @@ impl<'r, 'd> Ctx<'r, 'd> {
             }
             self.sink.string(s, &p, "name", Optional);
             let joints = self.idx_array(s, &p, "joints", Nodes, Required);
+            // A skeleton reference does not make its node "used" (Khronos agrees).
+            let was_used = s
+                .get("skeleton")
+                .and_then(Value::as_uint)
+                .and_then(|n| self.used[Nodes as usize].get(n as usize).copied());
             let skeleton = self.idx(s, &p, "skeleton", Nodes, Optional);
+            if let (Some(sk), Some(false)) = (skeleton, was_used) {
+                self.used[Nodes as usize][sk] = false;
+            }
             if let Some(ai) = self.idx(s, &p, "inverseBindMatrices", Accessors, Optional)
                 && let Some(a) = self.accessor(ai)
             {
@@ -2318,13 +2414,16 @@ impl<'r, 'd> Ctx<'r, 'd> {
                 if !(a.ty == "MAT4" && a.ct == FLOAT && !a.normalized) {
                     self.sink.error(
                         "SKIN_IBM_INVALID_FORMAT",
-                        ip,
+                        ip.clone(),
                         format!(
                             "Invalid IBM accessor format '{}'. Must be one of ('MAT4, FLOAT').",
                             describe(&a)
                         ),
                     );
-                } else if a.count < joints.len() {
+                } else {
+                    self.elem_checks.push(ElemCheck { acc: ai, kind: Check::Ibm, ptr: ip.clone() });
+                }
+                if a.count < joints.len() {
                     self.sink.error(
                         "INVALID_IBM_ACCESSOR_COUNT",
                         ip,
@@ -2336,7 +2435,11 @@ impl<'r, 'd> Ctx<'r, 'd> {
                     );
                 }
             }
-            if let Some(&first) = joints.first() {
+            let listed = s.get("joints").and_then(Value::as_array).is_some_and(|j| !j.is_empty());
+            if listed && joints.is_empty() {
+                // Every joint is unresolved, so there is no common root either.
+                self.sink.error("SKIN_NO_COMMON_ROOT", join(&p, "joints"), "Joints do not have a common root.");
+            } else if let Some(&first) = joints.first() {
                 let r = self.root_of(first);
                 if joints.iter().any(|&j| self.root_of(j) != r) {
                     self.sink.error(
@@ -2404,10 +2507,17 @@ impl<'r, 'd> Ctx<'r, 'd> {
                 .sink
                 .array(anim, &p, "channels", Required)
                 .unwrap_or(&[]);
+            // Khronos quirk, reproduced for identical reports: a channel without a valid
+            // `sampler` leaves its index on the pointer path, so unused samplers of this
+            // animation are reported under `/channels/<i>/samplers/<j>`.
+            let mut leaked: Vec<usize> = Vec::new();
             for (ci, ch) in channels.iter().enumerate() {
                 let cp = join_idx(&join(&p, "channels"), ci);
                 if !self.sink.props(ch, &cp, &["sampler", "target"]) {
                     continue;
+                }
+                if ch.get("sampler").and_then(Value::as_uint).is_none() {
+                    leaked.push(ci);
                 }
                 let si = match self.sink.uint(ch, &cp, "sampler", Required) {
                     Some(s) if (s as usize) < parsed.len() => {
@@ -2432,7 +2542,8 @@ impl<'r, 'd> Ctx<'r, 'd> {
                     continue;
                 }
                 let node = self.idx(t, &tp, "node", Nodes, Optional);
-                let paths: &[&str] = if self.ext_used.iter().any(|e| e == "KHR_animation_pointer") {
+                self.channel_pointer(t, &tp, node);
+                let paths: &[&str] = if self.loaded("KHR_animation_pointer") {
                     &["translation", "rotation", "scale", "weights", "pointer"]
                 } else {
                     &["translation", "rotation", "scale", "weights"]
@@ -2460,6 +2571,9 @@ impl<'r, 'd> Ctx<'r, 'd> {
                     if self.node_matrix[nd] && path != "weights" {
                         self.sink.error("ANIMATION_CHANNEL_TARGET_NODE_MATRIX", tp.clone(), "Animation channel cannot target TRS properties of a node with defined matrix.");
                     }
+                    if matches!(path, "translation" | "rotation" | "scale") && self.node_skin(nd).is_some() {
+                        self.sink.warn("ANIMATION_CHANNEL_TARGET_NODE_SKIN", join(&tp, "path"), "Animated TRS properties will not affect a skinned mesh.");
+                    }
                     if path == "weights" {
                         morphs = self.node_mesh[nd]
                             .and_then(|m| self.meshes.get(m))
@@ -2480,11 +2594,21 @@ impl<'r, 'd> Ctx<'r, 'd> {
                     );
                 }
             }
+            let samplers_ptr = match leaked.split_last() {
+                None => join(&p, "samplers"),
+                Some((_, kept)) => {
+                    let mut base = join(&p, "channels");
+                    for &c in kept {
+                        base = join_idx(&base, c);
+                    }
+                    join(&base, "samplers")
+                }
+            };
             for (si, used) in sampler_used.iter().enumerate() {
                 if !used {
                     self.sink.info(
                         "UNUSED_OBJECT",
-                        join_idx(&join(&p, "samplers"), si),
+                        join_idx(&samplers_ptr, si),
                         "This object may be unused.",
                     );
                 }
@@ -2642,8 +2766,10 @@ impl<'r, 'd> Ctx<'r, 'd> {
             Skins,
             Textures,
         ] {
+            let elems = self.root.get(NAMES[c as usize]).and_then(Value::as_array).unwrap_or(&[]);
             for (i, used) in self.used[c as usize].iter().enumerate() {
-                if !used {
+                // An element that is not an object was never parsed, so Khronos skips it.
+                if !used && elems.get(i).is_some_and(|e| e.as_object().is_some()) {
                     self.sink.info(
                         "UNUSED_OBJECT",
                         format!("/{}/{i}", NAMES[c as usize]),
@@ -2661,6 +2787,27 @@ impl<'r, 'd> Ctx<'r, 'd> {
                     format!("/nodes/{i}"),
                     "This object may be unused.",
                 );
+            }
+        }
+    }
+
+    /// Mesh `weights` that every node using the mesh overrides with its own.
+    fn unused_mesh_weights(&mut self) {
+        let root = self.root;
+        let nodes = root.get("nodes").and_then(Value::as_array).unwrap_or(&[]);
+        for (m, mesh, p) in items(root, Meshes) {
+            let has_prims = mesh.get("primitives").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+            if mesh.get("weights").and_then(Value::as_array).is_none()
+                || !has_prims
+                || !self.used[Meshes as usize].get(m).copied().unwrap_or(false)
+            {
+                continue;
+            }
+            let inherited = nodes.iter().any(|n| {
+                n.get("mesh").and_then(Value::as_uint) == Some(m as u64) && n.get("weights").is_none()
+            });
+            if !inherited {
+                self.sink.info("UNUSED_MESH_WEIGHTS", join(&p, "weights"), "The static morph target weights are always overridden.");
             }
         }
     }

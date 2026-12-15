@@ -32,7 +32,7 @@ for (const f of files) {
   // (a texture next to the model). Those are set aside; every other issue must match.
   const messages = (r) => JSON.stringify(r.issues.messages.filter((m) => m.code !== "IO_ERROR"));
   const a = messages(JSON.parse(out));
-  const b = messages(validate(readFileSync(f)));
+  const b = messages(validate(readFileSync(f), f));
   if (a === b) {
     console.log(`same    ${f}`);
   } else {

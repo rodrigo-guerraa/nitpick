@@ -24,17 +24,16 @@ one small binary, an MCP tool, or in the browser.
 | Nodes / scenes | node loops, multiple parents, matrix vs. TRS, non-unit rotations, skins vs. skinned meshes, non-root nodes in scenes |
 | Skins | inverse bind matrix format/count, common root, skeleton ancestry |
 | Animations | sampler input/output formats, increasing non-negative times, output counts (incl. CUBICSPLINE), duplicate targets, rotation outputs unit length |
-| Materials / textures / images / samplers / cameras | ranges, enums, alphaCutoff mode, image magic bytes vs. mimeType, PNG/JPEG dimensions |
-| Extensions | declared vs. used vs. required, `KHR_mesh_quantization` formats, unknown extensions reported as info |
+| Vertex data | unit-length NORMAL/TANGENT, tangent sign, COLOR_0 range, inverse bind matrices, JOINTS/WEIGHTS influences, sparse indices |
+| Materials / textures / images / samplers / cameras | ranges, enums, alphaCutoff mode, image decoding (PNG chunks, JPEG frames, WebP) vs. mimeType |
+| Extensions | declared vs. used vs. required, and the 22 extensions Khronos validates (materials, lights, variants, texture transform, WebP, node visibility/hoverability/selectability, animation pointer, mesh quantization); others reported as info |
 | Report | Khronos-style JSON report (same field names), plain-text report, exit code |
 | Interfaces | CLI (`nitpick file.glb [--json] [--strict]`), MCP stdio server (`nitpick --mcp`) |
 
-## Not in v1 (stated up front)
+## Not checked (Khronos does not check these either)
 
-- Full parity with all 170 Khronos issue codes, and every ratified extension's schema (gaps listed in PARITY.md).
-- Sparse accessor data checks (structure only).
-- KTX2/WebP image validation, Draco/meshopt-compressed data.
-- WASM build is designed for (core has no file system access) but needs `rustup target add wasm32-unknown-unknown`.
+- Extensions the Khronos validator does not validate either: KTX2 images (`KHR_texture_basisu`),
+  Draco and meshopt-compressed data. Both tools report them as `UNSUPPORTED_EXTENSION`.
 
 ## Issue codes
 

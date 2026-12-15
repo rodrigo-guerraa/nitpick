@@ -6,10 +6,6 @@ description = "Zero-dependency pure-Rust glTF 2.0 validator: CLI, MCP server, WA
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/rodrigo-guerraa/nitpick"
 
-[lib]
-# cdylib is the browser / Node build (wasm32-unknown-unknown); rlib is the Rust library.
-crate-type = ["rlib", "cdylib"]
-
 [[bin]]
 name = "nitpick"
 path = "src/main.rs"

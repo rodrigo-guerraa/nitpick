@@ -77,7 +77,7 @@ jobs:
         run: |
           export RUSTFLAGS="--remap-path-prefix=$HOME=/home --remap-path-prefix=$GITHUB_WORKSPACE=/src"
           cargo build --release
-          cargo build --release --lib --target wasm32-unknown-unknown
+          cargo rustc --release --lib --target wasm32-unknown-unknown --crate-type cdylib
 
       - name: WASM size budget
         run: |
@@ -99,6 +99,30 @@ jobs:
 
       - name: Native == WASM on the sample models
         run: node wasm/parity.mjs target/release/nitpick target/wasm32-unknown-unknown/release/nitpick.wasm "$RUNNER_TEMP/samples/Models"
+
+  khronos:
+    name: Khronos test suites (identical reports)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Fetch the Khronos glTF-Validator test suites (pinned commit)
+        run: |
+          git init -q "$RUNNER_TEMP/khronos" && cd "$RUNNER_TEMP/khronos"
+          git remote add origin https://github.com/KhronosGroup/glTF-Validator.git
+          git fetch -q --depth 1 origin 40a561dad1bfaee4f1adbcb3d0fb0718fdf6b200
+          git checkout -q FETCH_HEAD
+
+      - name: test/base, every report identical
+        run: python3 -I scripts/parity.py target/release/nitpick "$RUNNER_TEMP/khronos/test/base" base.json --require-exact
+
+      - name: test/ext, every report identical
+        run: python3 -I scripts/parity.py target/release/nitpick "$RUNNER_TEMP/khronos/test/ext" ext.json --require-exact
 
   hygiene:
     name: No hardcoded home paths
