@@ -8,7 +8,7 @@ pub enum Uri<'u> {
     },
     /// A relative path, percent-decoded.
     Relative(String),
-    /// Has a scheme such as `http:`; glint never fetches these.
+    /// Has a scheme such as `http:`; nitpick never fetches these.
     Absolute,
     /// Not a URI at all (e.g. `:` with an empty scheme).
     Invalid,
@@ -74,6 +74,8 @@ fn percent_decode_bytes(s: &str) -> Vec<u8> {
 }
 
 /// Standard base64 (RFC 4648) with padding; rejects anything else.
+/// The error carries no detail: every caller reports the same "invalid data URI" issue.
+#[allow(clippy::result_unit_err)]
 pub fn base64(s: &str) -> Result<Vec<u8>, ()> {
     const fn table() -> [u8; 256] {
         let mut t = [255u8; 256];

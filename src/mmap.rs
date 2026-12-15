@@ -52,7 +52,7 @@ pub mod win {
     const INVALID: isize = -1;
 
     /// The file handle stays open, shared for reading only, until the view is dropped: while
-    /// glint holds the map no other process can open the file for writing, so the bytes
+    /// nitpick holds the map no other process can open the file for writing, so the bytes
     /// cannot change under the validator. (If a writer already had it open, CreateFileW fails
     /// with a sharing violation and the caller falls back to reading the file.)
     pub struct Map {

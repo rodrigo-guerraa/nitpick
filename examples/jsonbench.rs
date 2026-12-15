@@ -1,6 +1,6 @@
 //! JSON parser throughput: `jsonbench <file.glb|file.json> [reps]` (for a GLB, its JSON chunk).
 #[global_allocator]
-static ALLOC: glint::fastalloc::FastAlloc = glint::fastalloc::FastAlloc;
+static ALLOC: nitpick::fastalloc::FastAlloc = nitpick::fastalloc::FastAlloc;
 fn main() {
     let path = std::env::args().nth(1).unwrap();
     let reps: usize = std::env::args().nth(2).and_then(|r| r.parse().ok()).unwrap_or(10);
@@ -13,9 +13,9 @@ fn main() {
     };
     let mut best = f64::MAX;
     for _ in 0..reps {
-        let arena = glint::json::Arena::default();
+        let arena = nitpick::json::Arena::default();
         let t = std::time::Instant::now();
-        let v = glint::json::parse(text, &arena).unwrap();
+        let v = nitpick::json::parse(text, &arena).unwrap();
         best = best.min(t.elapsed().as_secs_f64());
         std::hint::black_box(&v);
     }

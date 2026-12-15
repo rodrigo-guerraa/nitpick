@@ -2,9 +2,9 @@
 use std::time::Instant;
 fn sum(b: &[u8]) -> u64 {
     let mut acc = [0u64; 8];
-    for c in b.chunks_exact(64) {
-        for (i, w) in c.chunks_exact(8).enumerate() {
-            acc[i] = acc[i].wrapping_add(u64::from_le_bytes(w.try_into().unwrap()));
+    for c in b.as_chunks::<64>().0 {
+        for (i, w) in c.as_chunks::<8>().0.iter().enumerate() {
+            acc[i] = acc[i].wrapping_add(u64::from_le_bytes(*w));
         }
     }
     acc.iter().fold(0, |a, b| a.wrapping_add(*b))

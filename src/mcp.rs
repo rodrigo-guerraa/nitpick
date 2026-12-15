@@ -49,7 +49,7 @@ pub fn handle(line: &str, root: Option<&PathBuf>) -> Option<String> {
                 .and_then(Value::as_str)
                 .unwrap_or(PROTOCOL_VERSION);
             format!(
-                r#"{{"protocolVersion":{},"capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"glint","version":"{}"}}}}"#,
+                r#"{{"protocolVersion":{},"capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"nitpick","version":"{}"}}}}"#,
                 q(version),
                 env!("CARGO_PKG_VERSION")
             )

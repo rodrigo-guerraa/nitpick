@@ -1,6 +1,6 @@
-# glint v1 scope
+# nitpick v1 scope
 
-`glint` (working name: glTF + lint) is a zero-dependency, pure-Rust glTF 2.0 validator.
+`nitpick` (working name: glTF + lint) is a zero-dependency, pure-Rust glTF 2.0 validator.
 It is the Rust counterpart of the Khronos glTF-Validator (Dart), built in the style of the
 wrong.systems stack: headless, no external crates, small binary, CLI + MCP, WASM-ready core.
 
@@ -8,7 +8,7 @@ wrong.systems stack: headless, no external crates, small binary, CLI + MCP, WASM
 
 The wrong.systems engines (Sculta, Hullyeah, BoneDry, Rootcause, Jolteon) all exchange `.glb`.
 Today that output is checked with Python (`pygltflib` + `trimesh` in BoneDry's CI) and,
-optionally, the Khronos validator (Dart). glint lets an agent check its own `.glb` in-loop with
+optionally, the Khronos validator (Dart). nitpick lets an agent check its own `.glb` in-loop with
 one small binary, an MCP tool, or in the browser.
 
 ## In v1
@@ -27,7 +27,7 @@ one small binary, an MCP tool, or in the browser.
 | Materials / textures / images / samplers / cameras | ranges, enums, alphaCutoff mode, image magic bytes vs. mimeType, PNG/JPEG dimensions |
 | Extensions | declared vs. used vs. required, `KHR_mesh_quantization` formats, unknown extensions reported as info |
 | Report | Khronos-style JSON report (same field names), plain-text report, exit code |
-| Interfaces | CLI (`glint file.glb [--json] [--strict]`), MCP stdio server (`glint --mcp`) |
+| Interfaces | CLI (`nitpick file.glb [--json] [--strict]`), MCP stdio server (`nitpick --mcp`) |
 
 ## Not in v1 (stated up front)
 

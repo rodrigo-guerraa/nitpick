@@ -1,14 +1,14 @@
 use std::path::PathBuf;
 
 #[global_allocator]
-static ALLOC: glint::fastalloc::FastAlloc = glint::fastalloc::FastAlloc;
+static ALLOC: nitpick::fastalloc::FastAlloc = nitpick::fastalloc::FastAlloc;
 use std::process::ExitCode;
 
-const HELP: &str = "glint - glTF 2.0 validator
+const HELP: &str = "nitpick - glTF 2.0 validator
 
 USAGE:
-    glint <FILE|DIR>... [--json] [--strict] [--max-issues N] [--threads N] [--root DIR]
-    glint --mcp [--root DIR]
+    nitpick <FILE|DIR>... [--json] [--strict] [--max-issues N] [--threads N] [--root DIR]
+    nitpick --mcp [--root DIR]
 
 OPTIONS:
     --json          Print the Khronos-style JSON report
@@ -27,7 +27,7 @@ fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let (mut files, mut json, mut strict, mut mcp) = (Vec::new(), false, false, false);
     let mut root: Option<PathBuf> = None;
-    let mut opts = glint::Options::default();
+    let mut opts = nitpick::Options::default();
     let mut threads = 0usize;
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -51,7 +51,7 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             "-V" | "--version" => {
-                println!("glint {}", env!("CARGO_PKG_VERSION"));
+                println!("nitpick {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
             }
             f if f.starts_with('-') => return usage(&format!("unknown option {f}")),
@@ -60,7 +60,7 @@ fn main() -> ExitCode {
                 if p.is_dir() {
                     let mut found = Vec::new();
                     if let Err(e) = find_models(&p, &mut found) {
-                        eprintln!("glint: Cannot read folder '{f}': {e}.");
+                        eprintln!("nitpick: Cannot read folder '{f}': {e}.");
                         return ExitCode::from(2);
                     }
                     found.sort();
@@ -72,10 +72,10 @@ fn main() -> ExitCode {
         }
     }
     if mcp {
-        return match glint::mcp::serve(root) {
+        return match nitpick::mcp::serve(root) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("glint: {e}");
+                eprintln!("nitpick: {e}");
                 ExitCode::from(2)
             }
         };
@@ -103,7 +103,7 @@ fn main() -> ExitCode {
             }
             Err(e) => {
                 let _ = out.flush();
-                eprintln!("glint: {e}");
+                eprintln!("nitpick: {e}");
                 return ExitCode::from(2);
             }
         }
@@ -115,18 +115,18 @@ fn main() -> ExitCode {
 fn validate_all(
     files: &[PathBuf],
     root: &Option<PathBuf>,
-    opts: &glint::Options,
+    opts: &nitpick::Options,
     threads: usize,
-) -> Vec<Result<glint::Report, String>> {
+) -> Vec<Result<nitpick::Report, String>> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
     let auto = std::thread::available_parallelism().map_or(1, |n| n.get());
     let threads = if threads == 0 { auto } else { threads }.min(files.len());
     if threads <= 1 {
-        return files.iter().map(|f| glint::validate_path(f, root.clone(), opts)).collect();
+        return files.iter().map(|f| nitpick::validate_path(f, root.clone(), opts)).collect();
     }
     let next = AtomicUsize::new(0);
-    let slots: Vec<Mutex<Option<Result<glint::Report, String>>>> =
+    let slots: Vec<Mutex<Option<Result<nitpick::Report, String>>>> =
         files.iter().map(|_| Mutex::new(None)).collect();
     std::thread::scope(|s| {
         for _ in 0..threads {
@@ -134,7 +134,7 @@ fn validate_all(
                 // Work stealing by counter: a thread that drew a small file just takes the next.
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(f) = files.get(i) else { break };
-                *slots[i].lock().unwrap() = Some(glint::validate_path(f, root.clone(), opts));
+                *slots[i].lock().unwrap() = Some(nitpick::validate_path(f, root.clone(), opts));
             });
         }
     });
@@ -161,6 +161,6 @@ fn find_models(dir: &std::path::Path, out: &mut Vec<PathBuf>) -> std::io::Result
 }
 
 fn usage(msg: &str) -> ExitCode {
-    eprintln!("glint: {msg}\n\n{HELP}");
+    eprintln!("nitpick: {msg}\n\n{HELP}");
     ExitCode::from(2)
 }

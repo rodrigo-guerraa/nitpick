@@ -76,7 +76,7 @@ const ROOT_PROPS: [&str; 17] = [
     "extensionsRequired",
 ];
 
-/// Extensions whose rules glint applies. Anything else is reported as UNSUPPORTED_EXTENSION (info).
+/// Extensions whose rules nitpick applies. Anything else is reported as UNSUPPORTED_EXTENSION (info).
 /// One step of a JSON pointer, kept borrowed until a message needs the text.
 #[derive(Clone, Copy)]
 enum Seg<'a> {
@@ -698,7 +698,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
                         self.walk(child, path, in_ext || k == "extensions");
                         path.pop();
                     } else if in_ext && let Some(n) = child.as_uint().map(|n| n as usize) {
-                        // Inside an extension, glint does not validate the extension itself, but
+                        // Inside an extension, nitpick does not validate the extension itself, but
                         // it follows the usual reference names so referenced objects count as used.
                         let coll = match k.as_ref() {
                             "source" if render(path).starts_with("/textures/") => Some(Images),
@@ -2441,7 +2441,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
                     continue;
                 };
                 if path == "pointer" {
-                    continue; // KHR_animation_pointer targets are not validated by glint
+                    continue; // KHR_animation_pointer targets are not validated by nitpick
                 }
                 let mut morphs = 1;
                 if let Some(nd) = node {

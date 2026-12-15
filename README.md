@@ -1,38 +1,53 @@
-# glint
+# nitpick
 
-A zero-dependency, pure-Rust glTF 2.0 validator. One ~570 KB binary: CLI, MCP server, WASM-ready core.
+[![CI](https://github.com/rodrigo-guerraa/nitpick/actions/workflows/ci.yml/badge.svg)](https://github.com/rodrigo-guerraa/nitpick/actions/workflows/ci.yml)
+
+A zero-dependency, pure-Rust glTF 2.0 validator for AI agents and asset pipelines: native CLI
+(~570 KB), MCP server, and a 283 KB WASM build (110 KB gzipped).
 
 ```
-$ glint robot.glb
+$ nitpick robot.glb
 robot.glb
-  ERROR ACCESSOR_INDEX_OOB          /meshes/0/primitives/0/indices  1 index value(s) are >= the vertex count 3 (first: element 2 = 5).
+  ERROR ACCESSOR_INDEX_OOB          /meshes/0/primitives/0/indices  Indices accessor element at index 2 has value 5 that is greater than the maximum vertex index available (2).
   WARN  MESH_PRIMITIVE_NO_POSITION  /meshes/1/primitives/0/attributes  No POSITION attribute found.
-1 errors, 1 warnings, 0 infos, 0 hints
+  INFO  UNUSED_OBJECT               /meshes/1/primitives/0/attributes/TEXCOORD_0  This object may be unused.
+1 errors, 1 warnings, 1 infos, 0 hints
 ```
+
+The Khronos validator reports the same three issues, with the same pointers and severities.
 
 ## Why
 
 Every engine in a modern asset pipeline hands `.glb` files to the next one. Checking them today
-means Python (`pygltflib`, `trimesh`) or the Khronos validator (Dart). glint is a single small
+means Python (`pygltflib`, `trimesh`) or the Khronos validator (Dart). nitpick is a single small
 binary with no runtime, so an agent can check its own output in the loop.
 
 ## Use
 
 ```
-glint model.glb                 # human-readable report, exit 1 on errors
-glint model.glb --json          # Khronos-style JSON report (same field names)
-glint *.glb --strict            # warnings fail too
-glint assets/                   # every .gltf/.glb under a folder, on all cores
-glint --mcp --root ./assets     # MCP server on stdio, tool: gltf_validate
+nitpick model.glb                 # human-readable report, exit 1 on errors
+nitpick model.glb --json          # Khronos-style JSON report (same field names)
+nitpick *.glb --strict            # warnings fail too
+nitpick assets/                   # every .gltf/.glb under a folder, on all cores
+nitpick --mcp --root ./assets     # MCP server on stdio, tool: gltf_validate
 ```
 
 MCP client config:
 
 ```json
-{ "mcpServers": { "glint": { "command": "glint", "args": ["--mcp", "--root", "/path/to/assets"] } } }
+{ "mcpServers": { "nitpick": { "command": "nitpick", "args": ["--mcp", "--root", "/path/to/assets"] } } }
 ```
 
 `--root` refuses to read any file outside that folder, including buffers a `.gltf` points to.
+
+WASM (browser or Node), from `cargo build --release --lib --target wasm32-unknown-unknown`:
+
+```
+node wasm/nitpick.mjs nitpick.wasm model.glb      # prints the same JSON report as --json
+```
+
+The WASM build has no file system: it validates one GLB (or self-contained `.gltf`) from memory,
+and external files are the caller's job.
 
 ## What it checks
 
@@ -60,14 +75,21 @@ against it ([PARITY.md](PARITY.md)):
 - **Khronos's own test suite, 263 files:** 255 same pass/fail, 229 identical reports.
 - **0 crashes** on those files, on 2,687 real game assets, and on fuzzed corruptions.
 - **11–25× faster** than the Khronos validator on the same folders ([SPEED.md](SPEED.md)).
+- **Native == WASM:** identical reports from both builds on 628 models (the samples, 500 game
+  assets and the repo's test model). CI checks this on every push, with the 127 samples.
 
-What glint does not check yet is listed in PARITY.md.
+What nitpick does not check yet is listed in PARITY.md.
 
-## Build
+## Build and test
 
 ```
 cargo build --release
 cargo test
+cargo build --release --lib --target wasm32-unknown-unknown
+node wasm/parity.mjs target/release/nitpick target/wasm32-unknown-unknown/release/nitpick.wasm tests/models
 ```
+
+CI runs clippy, the tests and a CLI smoke test on Linux, macOS and Windows, then the
+native == WASM check on Linux. Binary sizes have budgets: 1 MiB native, 512 KiB WASM.
 
 License: MIT OR Apache-2.0.

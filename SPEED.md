@@ -17,15 +17,15 @@ Two sets of models:
 
 Each tool gets the folder and validates every model in it. Process start-up is included.
 
-| | glint, 1 thread | Khronos, 1 thread | glint, all cores | Khronos, all cores |
+| | nitpick, 1 thread | Khronos, 1 thread | nitpick, all cores | Khronos, all cores |
 |---|---:|---:|---:|---:|
 | Samples | 301 ms | 6,636 ms | 176 ms | 1,966 ms |
 | Kenney | 97 ms | 2,398 ms | 32 ms | 733 ms |
-| glint is faster by | 22× / 25× | | 11× / 23× | |
+| nitpick is faster by | 22× / 25× | | 11× / 23× | |
 
 Both tools use all cores by default, so the last two columns are what a user sees.
 
-### glint against its own first version
+### nitpick against its own first version
 
 These numbers come from the in-process harness (`examples/bench.rs`), the same one used for the
 first version.
@@ -49,7 +49,7 @@ In the order found, each by profiling first:
    element at a time. They now run in loops specialised for each component type and count, so
    the compiler vectorises them. Index statistics are cached, because many primitives share one
    index buffer.
-2. **`opt-level = 3` instead of `"s"`.** This made glint twice as fast and the binary 40% bigger
+2. **`opt-level = 3` instead of `"s"`.** This made nitpick twice as fast and the binary 40% bigger
    (573 KB now).
 3. **An arena for the JSON tree.** Arrays and objects are bump-allocated in 256 KB chunks, so the
    tree is built with a few hundred allocations instead of one per array or object (220,000 in the
@@ -76,7 +76,7 @@ The machine's limits, measured with `examples/bw.rs` and `examples/openfloor.rs`
 
 | Limit | Measured |
 |---|---|
-| Starting any process (`glint -V`, which does nothing) | 8.5 ms (`hostname.exe` takes 13 ms) |
+| Starting any process (`nitpick -V`, which does nothing) | 8.5 ms (`hostname.exe` takes 13 ms) |
 | Opening and mapping one file | 65–80 µs per file per thread. 500 files on 12 threads take 6.9 ms, 127 take 3.6 ms |
 | Memory read bandwidth | 13.0 GB/s on one core, 31.4 GB/s on all cores |
 | Bytes the samples must have read | 14.7 MB of JSON + 197.7 MB of accessor data ≈ 212 MB (only image headers are needed) |
@@ -85,10 +85,10 @@ The machine's limits, measured with `examples/bw.rs` and `examples/openfloor.rs`
 
 - **100× Khronos on Kenney, all cores:** 733 ms ÷ 100 = 7.3 ms. Starting the process alone takes
   8.5 ms. Add 6.9 ms to open the 500 files and no command-line tool on this machine can finish in
-  less than about 15.4 ms. The ceiling is 733 ÷ 15.4 ≈ **48×**. glint is at 23×.
+  less than about 15.4 ms. The ceiling is 733 ÷ 15.4 ≈ **48×**. nitpick is at 23×.
 - **100× Khronos on Kenney, one thread:** 2,398 ms ÷ 100 = 24 ms. One thread needs
   8.5 ms + 500 × 65 µs = 41 ms just to start and open the files. The ceiling is about **58×**.
-  glint is at 25×.
+  nitpick is at 25×.
 
 These limits come from the operating system: the time to create a process and open a file, which
 includes the antivirus check on open. No validator code can get under them.
@@ -99,7 +99,7 @@ On the samples, NodePerformanceTest takes 92 ms on its own core. The other 126 f
 it on the other cores. So the all-cores time can never be shorter than that one file, which is
 Amdahl's law: a part that runs on one core bounds the whole.
 
-- **100× glint's first version (1,175 ms → 11.75 ms):** the bandwidth floor allows it.
+- **100× nitpick's first version (1,175 ms → 11.75 ms):** the bandwidth floor allows it.
   212 MB ÷ 31.4 GB/s = 6.8 ms. But NodePerformanceTest would have to finish in 11.75 ms, 8× faster
   than now. Its JSON alone takes 29 ms to parse (427 MB/s). Its 40,000 accessors, 10,000 meshes and
   10,000 nodes take about 60 ms to check.
@@ -108,7 +108,7 @@ Amdahl's law: a part that runs on one core bounds the whole.
   of SIMD JSON parsers that is about 5 ms, which leaves about 2.5 ms for everything else. That is
   at the limit of the hardware, not a target.
 
-Reaching these would take two changes glint does not have. One is a SIMD JSON parser, about 6×
+Reaching these would take two changes nitpick does not have. One is a SIMD JSON parser, about 6×
 faster than the current one. The other is splitting a single file's validation across cores.
 Validation now runs as ordered passes over a shared state, so the second change means rebuilding
 the core. Even with both done perfectly, the samples would bottom out near the 10.4 ms floor
@@ -124,8 +124,8 @@ target/release/examples/bench <list.txt> 5          # list: one model path per l
 target/release/examples/bw <list.txt>               # memory bandwidth and file read speed
 target/release/examples/openfloor <list.txt> 12     # open + map only, no validation
 target/release/examples/jsonbench <file.glb> 10     # JSON parse speed
-glint --threads 1 --json <folder>                   # vs: gltf_validator -h 1 -c unlimited.yaml <folder>
+nitpick --threads 1 --json <folder>                   # vs: gltf_validator -h 1 -c unlimited.yaml <folder>
 ```
 
-`unlimited.yaml` holds `max-issues: 0`, so Khronos reports every issue as glint does with a large
+`unlimited.yaml` holds `max-issues: 0`, so Khronos reports every issue as nitpick does with a large
 `--max-issues`.

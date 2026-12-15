@@ -1,6 +1,6 @@
-//! Each test builds a small GLB in memory, breaks one rule, and checks glint reports exactly that.
+//! Each test builds a small GLB in memory, breaks one rule, and checks nitpick reports exactly that.
 
-use glint::{NoResolver, Options, Report, Severity, validate};
+use nitpick::{NoResolver, Options, Report, Severity, validate};
 
 /// Little-endian binary payload builder; every block is 4-byte aligned.
 #[derive(Default)]
@@ -53,7 +53,7 @@ fn glb(json: &str, bin: &[u8]) -> Vec<u8> {
 }
 
 /// A valid one-triangle asset. `{POS}` and `{IDX}` let tests swap in other data.
-const TRIANGLE: &str = r#"{"asset":{"version":"2.0","generator":"glint tests"},"scene":0,
+const TRIANGLE: &str = r#"{"asset":{"version":"2.0","generator":"nitpick tests"},"scene":0,
 "scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
 "meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}],
 "buffers":[{"byteLength":BUFLEN}],
@@ -196,7 +196,7 @@ fn reports_schema_problems() {
     assert_has(
         &run(
             &TRIANGLE.replace(
-                r#""asset":{"version":"2.0","generator":"glint tests"},"#,
+                r#""asset":{"version":"2.0","generator":"nitpick tests"},"#,
                 "",
             ),
             &bin,
@@ -325,21 +325,21 @@ fn never_panics_on_corrupt_input() {
 
 #[test]
 fn mcp_server_lists_and_runs_the_tool() {
-    let init = glint::mcp::handle(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#, None).unwrap();
-    assert!(init.contains(r#""serverInfo":{"name":"glint""#));
+    let init = nitpick::mcp::handle(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#, None).unwrap();
+    assert!(init.contains(r#""serverInfo":{"name":"nitpick""#));
     assert!(
-        glint::mcp::handle(
+        nitpick::mcp::handle(
             r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
             None
         )
         .is_none()
     );
     let list =
-        glint::mcp::handle(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, None).unwrap();
+        nitpick::mcp::handle(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, None).unwrap();
     assert!(list.contains("gltf_validate"));
-    let missing = glint::mcp::handle(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"gltf_validate","arguments":{"path":"nope.glb"}}}"#, None).unwrap();
+    let missing = nitpick::mcp::handle(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"gltf_validate","arguments":{"path":"nope.glb"}}}"#, None).unwrap();
     assert!(missing.contains(r#""isError":true"#));
-    let unknown = glint::mcp::handle(r#"{"jsonrpc":"2.0","id":4,"method":"bogus"}"#, None).unwrap();
+    let unknown = nitpick::mcp::handle(r#"{"jsonrpc":"2.0","id":4,"method":"bogus"}"#, None).unwrap();
     assert!(unknown.contains("-32601"));
 }
 
@@ -347,8 +347,8 @@ fn mcp_server_lists_and_runs_the_tool() {
 fn json_report_is_valid_json() {
     let r = run(TRIANGLE, &triangle_bin(&POS, &[0, 1, 9]));
     let json = r.to_json();
-    let arena = glint::json::Arena::default();
-    let parsed = glint::json::parse(&json, &arena).expect("report must be valid JSON");
+    let arena = nitpick::json::Arena::default();
+    let parsed = nitpick::json::parse(&json, &arena).expect("report must be valid JSON");
     let n = parsed
         .get("issues")
         .and_then(|i| i.get("numErrors"))

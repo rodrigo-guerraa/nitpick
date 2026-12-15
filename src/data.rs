@@ -120,10 +120,10 @@ impl View<'_> {
     fn offset(&self, i: usize, c: usize) -> usize {
         let cs = component_size(self.layout.ct);
         let base = i * self.stride;
-        if self.layout.rows == 0 {
-            base + c * cs
-        } else {
-            base + (c / self.layout.rows) * self.layout.column_stride + (c % self.layout.rows) * cs
+        // Matrices (rows > 0) store each column padded to a 4-byte boundary.
+        match c.checked_div(self.layout.rows) {
+            Some(col) => base + col * self.layout.column_stride + (c % self.layout.rows) * cs,
+            None => base + c * cs,
         }
     }
 

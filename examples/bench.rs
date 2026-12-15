@@ -4,33 +4,33 @@
 use std::time::Instant;
 
 #[global_allocator]
-static ALLOC: glint::fastalloc::FastAlloc = glint::fastalloc::FastAlloc;
+static ALLOC: nitpick::fastalloc::FastAlloc = nitpick::fastalloc::FastAlloc;
 
 fn main() {
     let mut args = std::env::args().skip(1);
     let list = args.next().expect("list file");
     let reps: usize = args.next().and_then(|r| r.parse().ok()).unwrap_or(5);
     let paths: Vec<String> = std::fs::read_to_string(&list).unwrap().lines().map(String::from).collect();
-    let opts = glint::Options { max_issues: usize::MAX, glb: None };
+    let opts = nitpick::Options { max_issues: usize::MAX, glb: None };
 
     let t = Instant::now();
     for p in &paths {
-        glint::validate_path(std::path::Path::new(p), None, &opts).unwrap();
+        nitpick::validate_path(std::path::Path::new(p), None, &opts).unwrap();
     }
     let e2e = t.elapsed();
-    // Warm file cache from here on: these measure glint, not the disk.
+    // Warm file cache from here on: these measure nitpick, not the disk.
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut e2e_1 = f64::INFINITY;
     let mut e2e_n = f64::INFINITY;
     for _ in 0..reps {
         let t = Instant::now();
         for p in &paths {
-            std::hint::black_box(glint::validate_path(std::path::Path::new(p), None, &opts).unwrap());
+            std::hint::black_box(nitpick::validate_path(std::path::Path::new(p), None, &opts).unwrap());
         }
         e2e_1 = e2e_1.min(t.elapsed().as_secs_f64());
         let t = Instant::now();
         par(&paths, threads, |p| {
-            std::hint::black_box(glint::validate_path(std::path::Path::new(p), None, &opts).unwrap());
+            std::hint::black_box(nitpick::validate_path(std::path::Path::new(p), None, &opts).unwrap());
         });
         e2e_n = e2e_n.min(t.elapsed().as_secs_f64());
     }
@@ -44,9 +44,9 @@ fn main() {
         let t = Instant::now();
         issues = 0;
         for (i, (p, b)) in files.iter().enumerate() {
-            let o = glint::Options { glb: Some(p.ends_with(".glb")), ..opts.clone() };
+            let o = nitpick::Options { glb: Some(p.ends_with(".glb")), ..opts.clone() };
             let f = Instant::now();
-            let r = glint::validate(b, p, &mut glint::NoResolver, &o);
+            let r = nitpick::validate(b, p, &mut nitpick::NoResolver, &o);
             per_file[i] = per_file[i].min(f.elapsed().as_secs_f64());
             issues += r.issues.len();
         }
@@ -59,8 +59,8 @@ fn main() {
     for _ in 0..reps {
         let t = Instant::now();
         par(&ordered, threads, |(p, b)| {
-            let o = glint::Options { glb: Some(p.ends_with(".glb")), ..opts.clone() };
-            std::hint::black_box(glint::validate(b, p, &mut glint::NoResolver, &o));
+            let o = nitpick::Options { glb: Some(p.ends_with(".glb")), ..opts.clone() };
+            std::hint::black_box(nitpick::validate(b, p, &mut nitpick::NoResolver, &o));
         });
         par_best = par_best.min(t.elapsed().as_secs_f64());
     }

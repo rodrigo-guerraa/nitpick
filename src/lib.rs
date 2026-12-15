@@ -1,8 +1,8 @@
-//! glint: a zero-dependency glTF 2.0 validator.
+//! nitpick: a zero-dependency glTF 2.0 validator.
 //!
 //! ```no_run
 //! let bytes = std::fs::read("model.glb").unwrap();
-//! let report = glint::validate(&bytes, "model.glb", &mut glint::NoResolver, &glint::Options::default());
+//! let report = nitpick::validate(&bytes, "model.glb", &mut nitpick::NoResolver, &nitpick::Options::default());
 //! println!("{}", report.to_text());
 //! ```
 
@@ -171,8 +171,8 @@ pub fn validate_path(path: &Path, root: Option<PathBuf>, opts: &Options) -> Resu
 }
 
 /// Plain C ABI for WebAssembly hosts, without wasm-bindgen:
-/// `glint_alloc(n)` -> write the file there -> `glint_validate(ptr, n)` returns the report
-/// length -> read it from `glint_report_ptr()`.
+/// `nitpick_alloc(n)` -> write the file there -> `nitpick_validate(ptr, n)` returns the report
+/// length -> read it from `nitpick_report_ptr()`.
 #[cfg(target_arch = "wasm32")]
 mod wasm {
     use std::cell::RefCell;
@@ -182,7 +182,7 @@ mod wasm {
     }
 
     #[unsafe(no_mangle)]
-    pub extern "C" fn glint_alloc(len: usize) -> *mut u8 {
+    pub extern "C" fn nitpick_alloc(len: usize) -> *mut u8 {
         let mut v = Vec::<u8>::with_capacity(len);
         let p = v.as_mut_ptr();
         std::mem::forget(v);
@@ -190,16 +190,16 @@ mod wasm {
     }
 
     /// # Safety
-    /// `ptr`/`len` must come from `glint_alloc`.
+    /// `ptr`/`len` must come from `nitpick_alloc`.
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn glint_free(ptr: *mut u8, len: usize) {
+    pub unsafe extern "C" fn nitpick_free(ptr: *mut u8, len: usize) {
         drop(unsafe { Vec::from_raw_parts(ptr, 0, len) });
     }
 
     /// # Safety
     /// `ptr` must point to `len` initialised bytes.
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn glint_validate(ptr: *const u8, len: usize) -> usize {
+    pub unsafe extern "C" fn nitpick_validate(ptr: *const u8, len: usize) -> usize {
         let data = unsafe { std::slice::from_raw_parts(ptr, len) };
         let report = crate::validate(data, "input", &mut crate::NoResolver, &Default::default());
         REPORT.with(|r| {
@@ -209,7 +209,7 @@ mod wasm {
     }
 
     #[unsafe(no_mangle)]
-    pub extern "C" fn glint_report_ptr() -> *const u8 {
+    pub extern "C" fn nitpick_report_ptr() -> *const u8 {
         REPORT.with(|r| r.borrow().as_ptr())
     }
 }

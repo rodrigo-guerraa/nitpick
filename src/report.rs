@@ -455,7 +455,7 @@ impl Report {
         let _ = write!(
             s,
             "\"validatorVersion\":{},",
-            q(concat!("glint ", env!("CARGO_PKG_VERSION")))
+            q(concat!("nitpick ", env!("CARGO_PKG_VERSION")))
         );
         let _ = write!(
             s,

@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  native:
+    name: Test & native CLI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --release --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --release
+
+      - name: Build release binary (path-remapped)
+        run: RUSTFLAGS="--remap-path-prefix=$HOME=/home --remap-path-prefix=$GITHUB_WORKSPACE=/src" cargo build --release
+
+      - name: CLI smoke test
+        run: |
+          set +e
+          out=$(./target/release/nitpick --json tests/models/robot.glb); code=$?
+          ./target/release/nitpick tests/models; folder_code=$?
+          set -e
+          echo "$out"
+          test "$code" -eq 1          # 1 = the model has errors
+          test "$folder_code" -eq 1   # folder input finds the same model
+          for c in ACCESSOR_INDEX_OOB MESH_PRIMITIVE_NO_POSITION UNUSED_OBJECT; do
+            echo "$out" | grep -q "\"$c\""
+          done
+
+      - name: Binary size budget (1 MiB)
+        run: |
+          BIN=target/release/nitpick; [ -f "$BIN.exe" ] && BIN="$BIN.exe"
+          BYTES=$(wc -c < "$BIN")
+          echo "Native binary: ${BYTES} bytes"
+          test "$BYTES" -le 1048576
+
+  wasm:
+    name: WASM build & native == WASM parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Clippy for wasm32
+        run: cargo clippy --release --lib --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Build native CLI & WASM (path-remapped)
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$HOME=/home --remap-path-prefix=$GITHUB_WORKSPACE=/src"
+          cargo build --release
+          cargo build --release --lib --target wasm32-unknown-unknown
+
+      - name: WASM size budget
+        run: |
+          WASM=target/wasm32-unknown-unknown/release/nitpick.wasm
+          BYTES=$(wc -c < "$WASM"); GZ=$(gzip -c "$WASM" | wc -c)
+          echo "WASM: ${BYTES} bytes (${GZ} gzipped)"
+          test "$BYTES" -le 524288
+          test "$GZ" -le 196608
+
+      - name: Native == WASM on the repo's models
+        run: node wasm/parity.mjs target/release/nitpick target/wasm32-unknown-unknown/release/nitpick.wasm tests/models
+
+      - name: Fetch the 127 glTF-Sample-Assets GLB files
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/KhronosGroup/glTF-Sample-Assets.git "$RUNNER_TEMP/samples"
+          cd "$RUNNER_TEMP/samples"
+          git sparse-checkout set --no-cone '/Models/*/glTF-Binary/*.glb'
+          find Models -name '*.glb' | wc -l
+
+      - name: Native == WASM on the sample models
+        run: node wasm/parity.mjs target/release/nitpick target/wasm32-unknown-unknown/release/nitpick.wasm "$RUNNER_TEMP/samples/Models"
+
+  hygiene:
+    name: No hardcoded home paths
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check
+        run: |
+          if grep -rnIE "/[U]sers/|[C]:\\\\[U]sers|/[h]ome/[a-z]" --exclude-dir=target --exclude-dir=.git .; then
+            echo "Found a hardcoded home path"
+            exit 1
+          fi

@@ -16,7 +16,7 @@ fn main() {
                         if read {
                             std::hint::black_box(std::fs::read(p).unwrap()[0]);
                         } else {
-                            let m = glint::mmap::open(std::path::Path::new(p)).unwrap();
+                            let m = nitpick::mmap::open(std::path::Path::new(p)).unwrap();
                             std::hint::black_box(m[0]);
                         }
                     }
