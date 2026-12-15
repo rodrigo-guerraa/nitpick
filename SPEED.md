@@ -65,7 +65,8 @@ Each found by profiling first:
 1. **Typed scanning loops for accessor data.** The min/max and index checks run in loops
    specialised for each component type and count, so the compiler vectorises them. Index
    statistics are cached, because many primitives share one index buffer.
-2. **`opt-level = 3` instead of `"s"`.** Twice as fast for a binary 40% bigger.
+2. **`opt-level = 3` instead of `"s"`.** Twice as fast for a binary 40% bigger (about 815 KB
+   now).
 3. **An arena for the JSON tree.** Arrays and objects are bump-allocated in 256 KB chunks: a few
    hundred allocations instead of one per array or object (220,000 in the big file).
 4. **A small-object allocator** (`src/fastalloc.rs`, in the CLI and the WASM build). The Windows

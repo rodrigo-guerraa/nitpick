@@ -158,13 +158,14 @@ impl Ctx<'_, '_> {
         }
     }
 
-    /// The body of a loaded extension on `o`, if it is an object.
+    /// The body of a loaded extension on `o`. A body that is not an object (already reported)
+    /// is read as an empty one, as in Khronos, so its required members are reported too.
     pub(super) fn ext_body<'v>(&self, o: &'v Value<'v>, name: &str) -> Option<&'v Value<'v>> {
         if !self.loaded(name) {
             return None;
         }
         let b = o.get("extensions")?.get(name)?;
-        b.as_object().map(|_| b)
+        Some(if b.as_object().is_some() { b } else { &Value::Object(&[]) })
     }
 
     // ---- Khronos getters ------------------------------------------------------------------
@@ -276,8 +277,12 @@ impl Ctx<'_, '_> {
             _ => {}
         }
         // Kept 64-bit: it is compared and printed, never used to index without a check.
-        let tc = self.sink.uint(t, &tp, "texCoord", Optional).unwrap_or(0);
-        let mut out = vec![(tp.clone(), tc)];
+        // Absent means set 0; unreadable (Khronos's -1) binds no set at all.
+        let tc = match t.get("texCoord") {
+            None => Some(0),
+            Some(_) => self.sink.uint(t, &tp, "texCoord", Optional),
+        };
+        let mut out: Vec<(String, u64)> = tc.map(|tc| (tp.clone(), tc)).into_iter().collect();
         if let Some(tt) = self.ext_body(t, "KHR_texture_transform") {
             let ep = format!("{tp}/extensions/KHR_texture_transform");
             if self.sink.props(tt, &ep, &["offset", "rotation", "scale", "texCoord"]) {
@@ -295,7 +300,7 @@ impl Ctx<'_, '_> {
 
     /// texCoord of a texture reference as Khronos reads it (default 0, invalid -1).
     fn tex_coord_of(o: &Value, key: &str) -> Option<i64> {
-        let t = o.get(key)?.as_object().map(|_| o.get(key).unwrap())?;
+        let t = o.get(key).filter(|t| t.as_object().is_some())?;
         Some(match t.get("texCoord") {
             None => 0,
             Some(v) => v.as_uint().map_or(-1, |n| n as i64),
@@ -570,7 +575,7 @@ impl Ctx<'_, '_> {
         let ep = format!("{pp}/extensions/KHR_materials_variants");
         self.sink.props(b, &ep, &["mappings"]);
         let mappings = self.map_list(b, &ep, "mappings").unwrap_or(&[]);
-        let mut seen: Vec<usize> = Vec::new();
+        let mut seen: std::collections::HashSet<usize> = Default::default();
         for (i, mp) in mappings.iter().enumerate() {
             let mpp = format!("{ep}/mappings/{i}");
             self.sink.props(mp, &mpp, &["variants", "material", "name"]);
@@ -578,15 +583,14 @@ impl Ctx<'_, '_> {
             let mut indices: Vec<Option<usize>> = Vec::new();
             if let Some(items) = self.sink.array(mp, &mpp, "variants", Required) {
                 let vp = join(&mpp, "variants");
-                let mut unique = Vec::new();
+                let mut unique: std::collections::HashSet<usize> = Default::default();
                 for (k, it) in items.iter().enumerate() {
                     match it.as_f64() {
                         Some(x) if x.fract() == 0.0 && x >= 0.0 => {
                             let x = x as usize;
-                            if unique.contains(&x) {
+                            if !unique.insert(x) {
                                 self.sink.error("DUPLICATE_ELEMENTS", join_idx(&vp, k), "Duplicate element.");
                             }
-                            unique.push(x);
                             indices.push(Some(x));
                         }
                         _ => {
@@ -606,10 +610,9 @@ impl Ctx<'_, '_> {
             let mut issues = Vec::new();
             for (k, v) in indices.iter().enumerate() {
                 let Some(v) = *v else { continue };
-                if seen.contains(&v) {
+                if !seen.insert(v) {
                     issues.push(("KHR_MATERIALS_VARIANTS_NON_UNIQUE_VARIANT", join_idx(&vp, k), "This variant is used more than once for this mesh primitive.".to_string()));
                 }
-                seen.push(v);
                 match variants.get_mut(v) {
                     Some(u) => *u = true,
                     None => issues.push(("UNRESOLVED_REFERENCE", join_idx(&vp, k), format!("Unresolved reference: {v}."))),
@@ -636,7 +639,8 @@ impl Ctx<'_, '_> {
     }
 
     /// KHR_animation_pointer on a channel target. `node` is the target node if it resolves.
-    pub(super) fn channel_pointer(&mut self, t: &Value, tp: &str, node: Option<usize>) {
+    /// KHR_animation_pointer on a channel target: the extension object itself.
+    pub(super) fn channel_pointer_read(&mut self, t: &Value, tp: &str) {
         let Some(b) = self.ext_body(t, "KHR_animation_pointer") else { return };
         let ep = format!("{tp}/extensions/KHR_animation_pointer");
         self.sink.props(b, &ep, &["pointer"]);
@@ -645,14 +649,21 @@ impl Ctx<'_, '_> {
         {
             self.sink.error("PATTERN_MISMATCH", join(&ep, "pointer"), format!("Value '{s}' does not match regexp pattern '^(?:\\/(?:[^/~]|~0|~1)*)*$'."));
         }
+    }
+
+    /// KHR_animation_pointer against its channel target: no node, and the path `pointer`.
+    /// `path` is the target's path if it is a valid one; Khronos prints `null` otherwise.
+    pub(super) fn channel_pointer_link(&mut self, t: &Value, tp: &str, has_node: bool, path: Option<&str>) {
+        if self.ext_body(t, "KHR_animation_pointer").is_none() {
+            return;
+        }
+        let ep = format!("{tp}/extensions/KHR_animation_pointer");
         self.sink.info("INCOMPLETE_EXTENSION_SUPPORT", ep.clone(), "Validation support for this extension is incomplete; the asset may have undetected issues.");
-        if node.is_some() {
+        if has_node {
             self.sink.error("KHR_ANIMATION_POINTER_ANIMATION_CHANNEL_TARGET_NODE", ep.clone(), "This extension requires the animation channel target node to be undefined.");
         }
-        if let Some(path) = t.get("path").and_then(Value::as_str)
-            && path != "pointer"
-        {
-            self.sink.error("KHR_ANIMATION_POINTER_ANIMATION_CHANNEL_TARGET_PATH", ep, format!("This extension requires the animation channel target path to be 'pointer'. Found '{path}' instead."));
+        if path != Some("pointer") {
+            self.sink.error("KHR_ANIMATION_POINTER_ANIMATION_CHANNEL_TARGET_PATH", ep, format!("This extension requires the animation channel target path to be 'pointer'. Found '{}' instead.", path.unwrap_or("null")));
         }
     }
 

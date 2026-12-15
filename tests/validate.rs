@@ -235,9 +235,14 @@ fn reports_node_loops_and_bad_rotations() {
     assert_has(&run(&looped, &bin), "NODE_LOOP");
     let rotated = TRIANGLE.replace(
         r#""nodes":[{"mesh":0}]"#,
-        r#""nodes":[{"mesh":0,"rotation":[0,0,0,2]}]"#,
+        r#""nodes":[{"mesh":0,"rotation":[0.5,0,0,0.5]}]"#,
     );
     assert_has(&run(&rotated, &bin), "ROTATION_NON_UNIT");
+    // A component outside [-1, 1] is a range error and, as in Khronos, nothing more.
+    let out_of_range = TRIANGLE.replace(r#""nodes":[{"mesh":0}]"#, r#""nodes":[{"mesh":0,"rotation":[0,0,0,2]}]"#);
+    let r = run(&out_of_range, &bin);
+    assert_has(&r, "VALUE_NOT_IN_RANGE");
+    assert!(!codes(&r).contains(&"ROTATION_NON_UNIT"));
 }
 
 #[test]
@@ -848,4 +853,54 @@ fn deep_skeletons_and_long_lists_stay_fast() {
     let took = start.elapsed();
     assert!(r.truncated);
     assert!(took.as_secs() < 20, "took {took:?}");
+}
+
+// ---- rules found by comparing against the Khronos binary on randomly broken models --------------
+
+/// One accessor must not serve two purposes (here: vertex attribute and indices).
+#[test]
+fn accessor_used_two_ways_is_reported() {
+    let json = TRIANGLE.replace(r#""indices":1"#, r#""indices":0"#);
+    assert_has(&run(&json, &triangle_bin(&POS, &[0, 1, 2])), "ACCESSOR_USAGE_OVERRIDE");
+}
+
+/// A reference to a collection element that is not an object is unresolved, like one past
+/// the end: Khronos never read that element.
+#[test]
+fn reference_to_a_non_object_is_unresolved() {
+    let r = run_gltf(r#"{"asset":{"version":"2.0"},"scenes":[[1,2]],"scene":0}"#);
+    let unresolved: Vec<_> = r.issues.iter().filter(|i| i.code == "UNRESOLVED_REFERENCE").map(|i| i.pointer.as_str()).collect();
+    assert_eq!(unresolved, ["/scene"], "{}", r.to_text());
+}
+
+/// An accessor without a usable `componentType` is still an accessor: what uses it is
+/// checked against what it does declare, and no data is read through it.
+#[test]
+fn incomplete_accessor_is_still_checked_where_used() {
+    let json = TRIANGLE.replace(r#""componentType":5126,"count":3,"type":"VEC3""#, r#""componentType":"x","count":3,"type":"VEC3""#);
+    let r = run(&json, &triangle_bin(&POS, &[0, 1, 2]));
+    let format = r.issues.iter().find(|i| i.code == "MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_INVALID_FORMAT").unwrap_or_else(|| panic!("{}", r.to_text()));
+    assert!(format.message.contains("'{VEC3, null}'"), "{}", format.message);
+    assert!(!codes(&r).contains(&"ACCESSOR_MIN_MISMATCH"));
+}
+
+/// A draw mode outside 0..=6 is a range error and switches off the count-against-mode check.
+#[test]
+fn unknown_draw_mode() {
+    let json = TRIANGLE.replace(r#""indices":1"#, r#""indices":1,"mode":7"#);
+    let r = run(&json, &triangle_bin(&POS, &[0, 1, 2]));
+    assert_has(&r, "VALUE_NOT_IN_RANGE");
+    assert!(!codes(&r).contains(&"MESH_PRIMITIVE_INCOMPATIBLE_MODE"), "{}", r.to_text());
+}
+
+/// Khronos holds a node matrix as 32-bit floats and tests it by splitting it into
+/// translation, rotation and scale and putting it back together.
+#[test]
+fn node_matrix_must_decompose() {
+    let with = |m: &str| run_gltf(&format!(r#"{{"asset":{{"version":"2.0"}},"nodes":[{{"matrix":[{m}],"children":[1]}},{{"name":"x","mesh":0}}],"meshes":[{{"primitives":[{{"attributes":{{"_A":0}}}}]}}]}}"#));
+    assert_has(&with("1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1.00000000001"), "NODE_MATRIX_DEFAULT");
+    assert_has(&with("1,1,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1"), "NODE_MATRIX_NON_TRS"); // shear
+    assert_has(&with("0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,1"), "NODE_MATRIX_NON_TRS"); // determinant 0
+    let scaled = with("2,0,0,0, 0,-1,0,0, 0,0,3,0, 1,2,3,1");
+    assert!(!codes(&scaled).iter().any(|c| c.starts_with("NODE_MATRIX")), "{}", scaled.to_text());
 }

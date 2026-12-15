@@ -3,7 +3,7 @@
 [![CI](https://github.com/rodrigo-guerraa/nitpick/actions/workflows/ci.yml/badge.svg)](https://github.com/rodrigo-guerraa/nitpick/actions/workflows/ci.yml)
 
 A zero-dependency, pure-Rust glTF 2.0 validator for AI agents and asset pipelines: native CLI
-(~760 KB), MCP server, and a 420 KB WASM build (157 KB gzipped).
+(~815 KB), MCP server, and a 460 KB WASM build (168 KB gzipped).
 
 ```
 $ nitpick robot.glb
@@ -111,7 +111,10 @@ against it ([PARITY.md](PARITY.md)):
 - **Khronos's own test suites, 382 files (`test/base` and `test/ext`):** the same issues in
   every report, down to infos and hints: same code, pointer, severity and message text, and the
   same `info` block. CI checks code and pointer on every push. What still differs is the order
-  of the issues, in 19 of the 382 reports.
+  of the issues, in 16 of the 382 reports.
+- **Randomly broken models:** on 550 models made by breaking a valid one at random, the Khronos
+  binary crashes on 13; on the other 537 nitpick gives the same report for 521. The 16 that
+  differ are listed, with their causes, in PARITY.md.
 - **500 real game assets:** the same issues (code and pointer) as the Khronos validator in
   every report.
 - **glTF-Sample-Assets, 127 GLB files:** same pass/fail and identical error lists on all 127.

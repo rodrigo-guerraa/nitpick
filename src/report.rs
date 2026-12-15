@@ -39,23 +39,11 @@ pub enum Req {
 }
 pub use Req::{Optional, Required};
 
-/// A number in a message, the way Khronos (Dart) prints it: `Infinity`, not Rust's `inf`.
-pub fn num(x: impl std::borrow::Borrow<f64>) -> String {
-    let x = *x.borrow();
-    if x.is_nan() {
-        "NaN".into()
-    } else if x.is_infinite() {
-        if x > 0.0 { "Infinity" } else { "-Infinity" }.into()
-    } else {
-        x.to_string()
-    }
-}
-
 /// A list of allowed values as Khronos prints it: `('a', 'b')` or `(1, 2)`.
 pub fn one_of<T: std::fmt::Display>(list: &[T], quoted: bool) -> String {
     let q = if quoted { "'" } else { "" };
     let items: Vec<String> = list.iter().map(|v| format!("{q}{v}{q}")).collect();
-    format!("({})", items.join(", "))
+    format!("({})", dart_short_list(items).join(", "))
 }
 
 const PHASES: usize = 4;
@@ -79,6 +67,69 @@ fn phase_of(code: &str) -> u8 {
         "TEXTURE_INVALID_IMAGE_MIME_TYPE" => 3,
         _ => 0,
     }
+}
+
+/// Dart prints a long iterable shortened: the first elements (at least three, until about 80
+/// characters), then `...`, then the last two. Khronos's messages inherit that, so a list of
+/// ten accessor formats reads `('a', 'b', 'c', ..., 'i', 'j')`. This follows
+/// `_iterablePartsToStrings` in the Dart core library.
+fn dart_short_list(all: Vec<String>) -> Vec<String> {
+    const LIMIT: usize = 80;
+    const HEAD: usize = 3;
+    const TAIL: usize = 2;
+    let cost = |s: &String| s.chars().count() + 2;
+    let mut parts: Vec<String> = Vec::new();
+    let mut length = 0;
+    let mut it = all.iter();
+    while length < LIMIT || parts.len() < HEAD {
+        match it.next() {
+            None => return parts,
+            Some(s) => {
+                length += cost(s);
+                parts.push(s.clone());
+            }
+        }
+    }
+    let rest: Vec<&String> = it.collect();
+    let count = parts.len() + rest.len();
+    let (penultimate, ultimate) = match rest.len() {
+        0 => {
+            if count <= HEAD + TAIL {
+                return parts;
+            }
+            let u = parts.pop().unwrap_or_default();
+            (parts.pop().unwrap_or_default(), u)
+        }
+        1 => {
+            if count <= HEAD + 1 {
+                parts.push(rest[0].clone());
+                return parts;
+            }
+            length += cost(rest[0]);
+            (parts.pop().unwrap_or_default(), rest[0].clone())
+        }
+        n => {
+            length += cost(rest[n - 2]) + cost(rest[n - 1]);
+            (rest[n - 2].clone(), rest[n - 1].clone())
+        }
+    };
+    let mut elided = count > parts.len() + TAIL;
+    if elided {
+        length += 5;
+    }
+    while length > LIMIT && parts.len() > HEAD {
+        length -= parts.pop().map_or(0, |s| cost(&s));
+        if !elided {
+            elided = true;
+            length += 5;
+        }
+    }
+    if elided {
+        parts.push("...".to_string());
+    }
+    parts.push(penultimate);
+    parts.push(ultimate);
+    parts
 }
 
 /// Collects issues. Its typed readers check a property and report what is wrong in one call,
@@ -265,7 +316,9 @@ impl Sink {
         req: Req,
     ) -> Option<&'v Value<'a>> {
         let v = o.get(key);
-        if v.is_none() && req == Required {
+        // To Khronos a JSON null is both a value of the wrong type (reported by the typed
+        // reader) and, for a required property, a missing one.
+        if matches!(v, None | Some(Value::Null)) && req == Required {
             self.error(
                 "UNDEFINED_PROPERTY",
                 if ptr.is_empty() { "/" } else { ptr },
@@ -292,10 +345,12 @@ impl Sink {
             Some(n) => Some(n),
             None => {
                 match v {
+                    // A whole number is an integer to Khronos however it is written (`-1.0`,
+                    // `1e21`), and is printed as one (64-bit, saturating).
                     Value::Number(n) if n.value.fract() == 0.0 => self.error(
                         "VALUE_NOT_IN_RANGE",
                         format!("{ptr}/{key}"),
-                        format!("Value {} is out of range.", crate::report::num(n.value)),
+                        format!("Value {} is out of range.", n.value as i64),
                     ),
                     _ => self.mismatch(ptr, key, v, "integer"),
                 }
@@ -322,11 +377,11 @@ impl Sink {
         let v = self.field(o, ptr, key, req)?;
         match v.as_f64() {
             Some(x) if x.is_finite() => Some(x),
-            Some(x) => {
+            Some(_) => {
                 self.error(
                     "VALUE_NOT_IN_RANGE",
                     format!("{ptr}/{key}"),
-                    format!("Value {} is out of range.", crate::report::num(x)),
+                    format!("Value {} is out of range.", crate::validate::dart_value(v)),
                 );
                 None
             }
@@ -344,10 +399,23 @@ impl Sink {
             self.error(
                 "VALUE_NOT_IN_RANGE",
                 format!("{ptr}/{key}"),
-                format!("Value {n} is out of range."),
+                format!("Value {} is out of range.", o.get(key).map(crate::validate::dart_value).unwrap_or_default()),
             );
         }
         Some(n)
+    }
+
+    /// A finite number that is at least `min` (or strictly greater, with `exclusive`), like
+    /// Khronos's `getFloat(min:)` / `getFloat(exclMin:)`. Anything else is reported and gives
+    /// None, so later comparisons skip it as they skip Khronos's NaN.
+    pub fn num_from(&mut self, o: &Value, ptr: &str, key: &str, req: Req, min: f64, exclusive: bool) -> Option<f64> {
+        let x = self.num(o, ptr, key, req)?;
+        if x < min || (exclusive && x == min) {
+            let shown = o.get(key).map(crate::validate::dart_value).unwrap_or_default();
+            self.error("VALUE_NOT_IN_RANGE", format!("{ptr}/{key}"), format!("Value {shown} is out of range."));
+            return None;
+        }
+        Some(x)
     }
 
     pub fn string<'v>(&mut self, o: &'v Value, ptr: &str, key: &str, req: Req) -> Option<&'v str> {
@@ -419,18 +487,18 @@ impl Sink {
         for (i, it) in items.iter().enumerate() {
             match it.as_f64() {
                 Some(x) if x.is_finite() => out.push(x),
-                Some(x) => {
+                Some(_) => {
                     self.error(
                         "VALUE_NOT_IN_RANGE",
                         format!("{ptr}/{key}/{i}"),
-                        format!("Value {} is out of range.", crate::report::num(x)),
+                        format!("Value {} is out of range.", crate::validate::dart_value(it)),
                     );
                     finite = false;
                 }
                 None => {
                     self.error(
                         "ARRAY_TYPE_MISMATCH",
-                        format!("{ptr}/{key}/{i}"),
+                        format!("{ptr}/{key}"), // at the array, as in Khronos
                         format!("Type mismatch. Array element {} is not a 'number'.", crate::validate::dart_value(it)),
                     );
                     return None;
@@ -448,6 +516,19 @@ impl Sink {
         req: Req,
         list: &[u64],
     ) -> Option<u64> {
+        // With a list of allowed values, any whole number outside it is "not in the list",
+        // negative ones included.
+        if let Some(Value::Number(x)) = o.get(key)
+            && x.value.fract() == 0.0
+            && (x.value < 0.0 || x.value > 9_007_199_254_740_992.0)
+        {
+            self.error(
+                "VALUE_NOT_IN_LIST",
+                format!("{ptr}/{key}"),
+                format!("Invalid value {}. Valid values are {}.", x.value as i64, one_of(list, false)),
+            );
+            return None;
+        }
         let n = self.uint(o, ptr, key, req)?;
         if !list.contains(&n) {
             self.error(

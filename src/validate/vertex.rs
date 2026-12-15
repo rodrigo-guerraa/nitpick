@@ -320,16 +320,16 @@ impl Ctx<'_, '_> {
     /// must be numbered from 0 without gaps, and both semantics must have the same count.
     fn influence_sets(attrs: &[crate::json::Member]) -> usize {
         let count = |base: &str| {
-            let (mut n, mut max) = (0usize, -1i64);
+            let (mut n, mut max) = (0i64, -1i64);
             for (name, _) in attrs {
                 if let Some((b, Some(s))) = semantic(name)
                     && b == base
                 {
                     n += 1;
-                    max = max.max(s as i64);
+                    max = max.max(s);
                 }
             }
-            if max + 1 != n as i64 { 0 } else { n }
+            if max.wrapping_add(1) != n { 0 } else { n as usize }
         };
         let (j, w) = (count("JOINTS"), count("WEIGHTS"));
         if j == w { j } else { 0 }

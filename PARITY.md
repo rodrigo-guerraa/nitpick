@@ -13,15 +13,45 @@ suites (382 files), run from each model's folder as the expected reports were:
 | Severity | 382 | 0 |
 | Message text | 382 | 0 |
 | `info` block (statistics and resource list) | 382 | 0 |
-| Order of the issues | 363 | 19 |
+| Order of the issues | 366 | 16 |
 
 Like Khronos, nitpick lists what it found in the JSON first, then problems loading buffers and
 images, then problems in the accessor data. Inside the first group the two tools walk the
-document in a different order in places, which is the 19.
+document in a different order in places, which is the 16.
 
 Two kinds of message are reproduced only for the common cases, because Khronos quotes the Dart
 runtime there: a malformed URI (`FormatException: ...`) and malformed JSON, where nitpick says
 `Unexpected character` or `Unexpected end of input` at its own offset.
+
+## Randomly broken models
+
+The suites test each rule once. To see what happens off that path, `scripts/diffgen.py` takes
+one valid model (skin, animation, morph target, material, cameras) and breaks it at random, one
+to three changes per copy: a value swapped for another of any type, a property added or
+removed, an array element duplicated or dropped. `scripts/kdiff.py` then runs both validators
+on every copy and compares whole reports: code, pointer, severity, message text and `info`.
+
+Against gltf_validator 2.0.0-dev.3.10, on 550 such models (seeds 1 and 2):
+
+| | Models |
+|---|---:|
+| Khronos crashes (uncaught runtime error) or prints no report | 13 |
+| Identical reports | 521 |
+| Different reports | 16 |
+
+The 16, by cause:
+
+- **10: a pointer bug in Khronos.** After a channel without a usable `sampler`, Khronos leaves
+  part of the animation's path behind, and later issues carry it (`/animations/nodes/4` for
+  `/nodes/4`). nitpick reports the real pointer.
+- **5: a skinned node inside a node loop.** Khronos 3.10 has no
+  `NODE_SKINNED_MESH_PARENT_TRANSFORMS` (3.11 added it), and the two tools walk a loop
+  differently.
+- **1: an index written as `1e21`.** Khronos reads it as the largest 64-bit integer and calls
+  the reference unresolved; nitpick calls it an invalid index.
+
+This comparison is what found most of the differences fixed in the December 2026 review: before
+it, the same 250 models of seed 1 gave 143 identical reports.
 
 ## Results
 
@@ -73,8 +103,8 @@ external files against the model's folder either way.
 
 | | nitpick 0.1 | gltf_validator 2.0.0-dev.3.10 |
 |---|---:|---:|
-| Windows binary | 757 KB | 5.5 MB |
-| WASM build | 419 KB (157 KB gzipped) | — |
+| Windows binary | 813 KB | 5.5 MB |
+| WASM build | 462 KB (168 KB gzipped) | — |
 | Runtime dependencies | none | none (Dart AOT) |
 
 Speed: nitpick is 11–26× faster than gltf_validator when both validate the same folder. See

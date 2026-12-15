@@ -24,7 +24,7 @@ impl Ctx<'_, '_> {
     pub(super) fn node_skin(&self, n: usize) -> Option<usize> {
         let nd = self.root.get("nodes")?.as_array()?.get(n)?;
         let s = us(nd.get("skin")?.as_uint()?);
-        (s < self.len[Skins as usize]).then_some(s)
+        self.is_object(Skins, s as u64).then_some(s)
     }
 
     /// Ancestors of `n` including itself, nearest first; stops at a loop.

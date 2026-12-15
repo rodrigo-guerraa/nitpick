@@ -100,6 +100,12 @@ pub struct Accessor {
     /// Sizes from the JSON stay 64-bit (they go up to 2^53), so a 32-bit build such as wasm32
     /// reports exactly what a 64-bit one does. They become `usize` only to slice real data.
     pub count: u64,
+    /// False when `count` is missing or invalid (it is then stored as 0). Like Khronos,
+    /// nitpick keeps an accessor whose `componentType`, `type` or `count` is unusable, so
+    /// that whatever refers to it is still checked: `ct` is then 0 and `ty` is "null".
+    pub count_known: bool,
+    /// A `type` string that is not one of the seven, kept to print it as Khronos does.
+    pub odd_type: Option<Box<str>>,
     pub normalized: bool,
     pub buffer_view: Option<usize>,
     pub byte_offset: u64,
@@ -109,6 +115,24 @@ pub struct Accessor {
     /// Every element lies inside its buffer view (checked once, so reads can't go out of range).
     pub in_bounds: bool,
     pub layout: Layout,
+}
+
+impl Accessor {
+    /// True when component type, type and count are all usable, so elements can be read.
+    pub fn complete(&self) -> bool {
+        self.count_known && self.odd_type.is_none() && self.ty != "null" && COMPONENT_TYPES.contains(&self.ct)
+    }
+
+    /// The element count, if the accessor declares a usable one.
+    pub fn count_opt(&self) -> Option<u64> {
+        self.count_known.then_some(self.count)
+    }
+
+    /// The count as Khronos holds it: -1 when unusable. For comparisons and messages that
+    /// must come out the same.
+    pub fn k_count(&self) -> i64 {
+        if self.count_known { self.count.min(i64::MAX as u64) as i64 } else { -1 }
+    }
 }
 
 /// A borrowed window onto accessor data. Nothing is copied: `get` decodes one component
