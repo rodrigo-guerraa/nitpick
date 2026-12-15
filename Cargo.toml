@@ -1,0 +1,19 @@
+[package]
+name = "glint"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency pure-Rust glTF 2.0 validator: CLI, MCP server, WASM-ready core"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "glint"
+path = "src/main.rs"
+
+# No [dependencies]: everything (JSON, base64, PNG/JPEG headers, MCP) is written here.
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

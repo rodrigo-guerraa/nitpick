@@ -1,0 +1,131 @@
+# Speed
+
+Measured on one Windows 10 machine with 12 logical cores, with the file cache warm. Each time is the
+best of 5 runs (3 for Khronos where noted). Issue counts did not change at any step: parity with
+Khronos after the work is the same as before it (229 / 245 / 255 of the 263 test files, 127 / 127 of
+the samples; see [PARITY.md](PARITY.md)).
+
+Two sets of models:
+
+- **Samples:** the 127 `.glb` files of glTF-Sample-Assets, 473 MB. One file, NodePerformanceTest
+  (38 MB, of which 12.4 MB is JSON), is far heavier than the rest.
+- **Kenney:** 500 small game assets, 13.5 MB in total. This is what most real use looks like.
+
+## Results
+
+### Command line against command line
+
+Each tool gets the folder and validates every model in it. Process start-up is included.
+
+| | glint, 1 thread | Khronos, 1 thread | glint, all cores | Khronos, all cores |
+|---|---:|---:|---:|---:|
+| Samples | 301 ms | 6,636 ms | 176 ms | 1,966 ms |
+| Kenney | 97 ms | 2,398 ms | 32 ms | 733 ms |
+| glint is faster by | 22× / 25× | | 11× / 23× | |
+
+Both tools use all cores by default, so the last two columns are what a user sees.
+
+### glint against its own first version
+
+These numbers come from the in-process harness (`examples/bench.rs`), the same one used for the
+first version.
+
+| | First version | Now, 1 thread | Now, 12 threads |
+|---|---:|---:|---:|
+| Samples, validation only | 1,175 ms | 162 ms (7.2×) | 107 ms (11×) |
+| Samples, reading the files included | 1,464 ms | 266 ms (5.5×) | 133 ms (11×) |
+| Kenney, validation only | 110 ms | 14.6 ms (7.6×) | 3.5 ms (31×) |
+| Kenney, reading the files included | 212 ms | 96 ms (2.2×) | 15.3 ms (14×) |
+
+The single-thread "reading the files included" times are first runs in a fresh process, as the
+first version's were. Repeat runs are faster (244 ms and 83 ms). The 12-thread times are the best
+of 5.
+
+## What made it faster
+
+In the order found, each by profiling first:
+
+1. **Typed scanning loops for accessor data.** The min/max and index checks were generic, one
+   element at a time. They now run in loops specialised for each component type and count, so
+   the compiler vectorises them. Index statistics are cached, because many primitives share one
+   index buffer.
+2. **`opt-level = 3` instead of `"s"`.** This made glint twice as fast and the binary 40% bigger
+   (573 KB now).
+3. **An arena for the JSON tree.** Arrays and objects are bump-allocated in 256 KB chunks, so the
+   tree is built with a few hundred allocations instead of one per array or object (220,000 in the
+big file), and freed at once.
+4. **A small-object allocator** (`src/fastalloc.rs`, binaries only). The Windows heap costs about
+   80 ns per allocate and free. This allocator keeps per-thread free lists and costs a few
+   nanoseconds. It also keeps released 64–256 KB blocks, so arena chunks are not handed back to
+   the OS and faulted in again. Validating the big file a second time in the same process now
+causes 800 page faults instead of 8,700.
+5. **Lazy JSON pointers.** Every reference used to build its pointer string (`/meshes/3/...`)
+   eagerly, in case of an error. Pointers are now built only when an issue is reported. The
+   extension walk keeps a stack of borrowed path segments instead of strings.
+6. **Small fixes found by a sampling profiler:** a bitmap instead of `Vec::contains` for duplicate
+   indices (a scene can list 10,000 roots), and inlined comparisons for short object keys.
+7. **Memory-mapped input** (`src/mmap.rs`, Windows; other systems read the file). Only the pages
+   validation touches are read. That is the JSON, the accessor data and image headers: less than
+   half of the sample files' bytes.
+8. **Several files at once.** The CLI validates files on all cores and prints the reports in the
+   order given.
+
+## Is 100× possible?
+
+The machine's limits, measured with `examples/bw.rs` and `examples/openfloor.rs`:
+
+| Limit | Measured |
+|---|---|
+| Starting any process (`glint -V`, which does nothing) | 8.5 ms (`hostname.exe` takes 13 ms) |
+| Opening and mapping one file | 65–80 µs per file per thread. 500 files on 12 threads take 6.9 ms, 127 take 3.6 ms |
+| Memory read bandwidth | 13.0 GB/s on one core, 31.4 GB/s on all cores |
+| Bytes the samples must have read | 14.7 MB of JSON + 197.7 MB of accessor data ≈ 212 MB (only image headers are needed) |
+
+### Ruled out by the measurements
+
+- **100× Khronos on Kenney, all cores:** 733 ms ÷ 100 = 7.3 ms. Starting the process alone takes
+  8.5 ms. Add 6.9 ms to open the 500 files and no command-line tool on this machine can finish in
+  less than about 15.4 ms. The ceiling is 733 ÷ 15.4 ≈ **48×**. glint is at 23×.
+- **100× Khronos on Kenney, one thread:** 2,398 ms ÷ 100 = 24 ms. One thread needs
+  8.5 ms + 500 × 65 µs = 41 ms just to start and open the files. The ceiling is about **58×**.
+  glint is at 25×.
+
+These limits come from the operating system: the time to create a process and open a file, which
+includes the antivirus check on open. No validator code can get under them.
+
+### Not ruled out, but one file blocks it
+
+On the samples, NodePerformanceTest takes 92 ms on its own core. The other 126 files finish around
+it on the other cores. So the all-cores time can never be shorter than that one file, which is
+Amdahl's law: a part that runs on one core bounds the whole.
+
+- **100× glint's first version (1,175 ms → 11.75 ms):** the bandwidth floor allows it.
+  212 MB ÷ 31.4 GB/s = 6.8 ms. But NodePerformanceTest would have to finish in 11.75 ms, 8× faster
+  than now. Its JSON alone takes 29 ms to parse (427 MB/s). Its 40,000 accessors, 10,000 meshes and
+  10,000 nodes take about 60 ms to check.
+- **100× Khronos on the samples, all cores (1,966 ms → 19.7 ms):** the floor is about
+  8.5 ms (process) + 3.6 ms (opening files) + the parse time of that 12.4 MB of JSON. At the few GB/s
+  of SIMD JSON parsers that is about 5 ms, which leaves about 2.5 ms for everything else. That is
+  at the limit of the hardware, not a target.
+
+Reaching these would take two changes glint does not have. One is a SIMD JSON parser, about 6×
+faster than the current one. The other is splitting a single file's validation across cores.
+Validation now runs as ordered passes over a shared state, so the second change means rebuilding
+the core. Even with both done perfectly, the samples would bottom out near the 10.4 ms floor
+(opening plus bandwidth), only just under the 11.75 ms target. My estimate for what that work
+would really give is about 40× the first version, not 100×. That is an estimate, not a
+measurement.
+
+## Reproduce
+
+```
+cargo build --release --examples
+target/release/examples/bench <list.txt> 5          # list: one model path per line
+target/release/examples/bw <list.txt>               # memory bandwidth and file read speed
+target/release/examples/openfloor <list.txt> 12     # open + map only, no validation
+target/release/examples/jsonbench <file.glb> 10     # JSON parse speed
+glint --threads 1 --json <folder>                   # vs: gltf_validator -h 1 -c unlimited.yaml <folder>
+```
+
+`unlimited.yaml` holds `max-issues: 0`, so Khronos reports every issue as glint does with a large
+`--max-issues`.
