@@ -15,6 +15,10 @@ const expand = (a) =>
       ? readdirSync(a, { recursive: true }).filter((f) => /\.glb$/i.test(f)).sort().map((f) => join(a, f))
       : [a];
 const files = args.flatMap(expand);
+if (files.length === 0) {
+  console.error("no models found: refusing to report success on nothing");
+  process.exit(1);
+}
 const validate = await load(wasm);
 let failed = 0;
 for (const f of files) {
