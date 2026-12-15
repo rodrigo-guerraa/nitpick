@@ -147,7 +147,11 @@ mod tests {
                 for &to in &sizes {
                     let l = Layout::from_size_align(from, 8).unwrap();
                     let p = a.alloc(l);
-                    assert!(!p.is_null() && (p as usize).is_multiple_of(16));
+                    // Blocks from the size classes are 16-aligned; a request too big for them
+                    // goes to the system, which only promises the layout's own alignment
+                    // (8 here, and 32-bit Windows gives exactly that).
+                    let align = if class(&l).is_some() { 16 } else { l.align() };
+                    assert!(!p.is_null() && (p as usize).is_multiple_of(align), "{from} bytes");
                     for i in 0..from {
                         p.add(i).write(i as u8);
                     }
