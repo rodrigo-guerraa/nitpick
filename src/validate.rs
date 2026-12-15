@@ -358,7 +358,7 @@ pub(crate) struct Ctx<'r, 'd> {
     accessors: Vec<Option<Accessor>>,
     index_cache: std::collections::HashMap<usize, crate::scan::IndexStats>,
     /// Per material: (JSON pointer of each texture binding, its texCoord).
-    material_uvs: Vec<Vec<(String, usize)>>,
+    material_uvs: Vec<Vec<(String, u64)>>,
     /// Per material: (needs a tangent space, can generate one from a normal texture).
     material_tangent: Vec<(bool, bool)>,
     meshes: Vec<MeshFacts>,
@@ -1584,7 +1584,7 @@ impl<'r, 'd> Ctx<'r, 'd> {
     }
 
     /// A textureInfo; returns its texture-coordinate bindings (see `texture_ref`).
-    fn texture_info(&mut self, o: &Value, ptr: &str, key: &str, extra: Option<&str>) -> Vec<(String, usize)> {
+    fn texture_info(&mut self, o: &Value, ptr: &str, key: &str, extra: Option<&str>) -> Vec<(String, u64)> {
         self.texture_ref(o, ptr, key, extra)
     }
 
@@ -1966,10 +1966,10 @@ impl<'r, 'd> Ctx<'r, 'd> {
         }
         if let Some(mi) = material {
             for (binding, tc) in self.material_uvs.get(mi).cloned().unwrap_or_default() {
-                if let Some(u) = used_uvs.get_mut(tc) {
+                if let Some(u) = used_uvs.get_mut(us(tc)) {
                     *u = true;
                 }
-                if tc + 1 > contiguous_uvs {
+                if tc >= contiguous_uvs as u64 {
                     self.sink.error(
                         "MESH_PRIMITIVE_TOO_FEW_TEXCOORDS",
                         join(pp, "material"),

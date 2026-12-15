@@ -122,7 +122,7 @@ const HALF_PI: f64 = std::f64::consts::FRAC_PI_2;
 /// Facts a material's extensions add for its primitives.
 #[derive(Default)]
 pub(super) struct MaterialExt {
-    pub uvs: Vec<(String, usize)>,
+    pub uvs: Vec<(String, u64)>,
     pub needs_tangent: bool,
 }
 
@@ -257,7 +257,7 @@ impl Ctx<'_, '_> {
 
     /// A texture reference, core or in an extension: index, texCoord and KHR_texture_transform.
     /// Returns every texture-coordinate binding it adds to the material.
-    pub(super) fn texture_ref(&mut self, o: &Value, ptr: &str, key: &str, extra: Option<&str>) -> Vec<(String, usize)> {
+    pub(super) fn texture_ref(&mut self, o: &Value, ptr: &str, key: &str, extra: Option<&str>) -> Vec<(String, u64)> {
         let Some(t) = self.sink.field(o, ptr, key, Optional) else { return Vec::new() };
         let tp = esc_join(ptr, key);
         let mut allowed = vec!["index", "texCoord"];
@@ -275,7 +275,8 @@ impl Ctx<'_, '_> {
             }
             _ => {}
         }
-        let tc = us(self.sink.uint(t, &tp, "texCoord", Optional).unwrap_or(0));
+        // Kept 64-bit: it is compared and printed, never used to index without a check.
+        let tc = self.sink.uint(t, &tp, "texCoord", Optional).unwrap_or(0);
         let mut out = vec![(tp.clone(), tc)];
         if let Some(tt) = self.ext_body(t, "KHR_texture_transform") {
             let ep = format!("{tp}/extensions/KHR_texture_transform");
@@ -285,7 +286,7 @@ impl Ctx<'_, '_> {
                 self.float_list(tt, &ep, "scale", 2, f64::NEG_INFINITY, f64::INFINITY);
                 // The transform's texCoord overrides the binding's: both must exist.
                 if let Some(n) = self.sink.uint(tt, &ep, "texCoord", Optional) {
-                    out.push((ep, us(n)));
+                    out.push((ep, n));
                 }
             }
         }
@@ -623,9 +624,9 @@ impl Ctx<'_, '_> {
                 } else {
                     self.used[Materials as usize][mi] = true;
                     for (binding, tc) in self.material_uvs.get(mi).cloned().unwrap_or_default() {
-                        if tc + 1 > uv_sets {
+                        if tc >= uv_sets as u64 {
                             self.sink.error("MESH_PRIMITIVE_TOO_FEW_TEXCOORDS", join(&mpp, "material"), format!("Material is incompatible with mesh primitive: Texture binding '{binding}' needs 'TEXCOORD_{tc}' attribute."));
-                        } else if let Some(u) = used_uvs.get_mut(tc) {
+                        } else if let Some(u) = used_uvs.get_mut(us(tc)) {
                             *u = true;
                         }
                     }
