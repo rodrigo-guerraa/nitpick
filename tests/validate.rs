@@ -904,3 +904,18 @@ fn node_matrix_must_decompose() {
     let scaled = with("2,0,0,0, 0,-1,0,0, 0,0,3,0, 1,2,3,1");
     assert!(!codes(&scaled).iter().any(|c| c.starts_with("NODE_MATRIX")), "{}", scaled.to_text());
 }
+
+/// A relative path given to the MCP tool is looked up inside the root, and the report names
+/// the file as the client did.
+#[test]
+fn mcp_relative_paths_are_inside_the_root() {
+    let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/models").canonicalize().unwrap();
+    let call = |path: &str| {
+        let req = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"gltf_validate","arguments":{{"path":"{path}"}}}}}}"#);
+        nitpick::mcp::handle(&req, Some(&models)).unwrap()
+    };
+    let found = call("robot.glb");
+    assert!(found.contains("ACCESSOR_INDEX_OOB") && found.contains(r#"\"uri\":\"robot.glb\""#), "{found}");
+    let escape = call("../validate.rs");
+    assert!(escape.contains("outside the allowed root") && !escape.contains("tests"), "{escape}");
+}

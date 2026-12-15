@@ -13,7 +13,7 @@ const SUPPORTED_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"]
 /// Longest request line accepted. A request holds a method and a path, never megabytes.
 const MAX_LINE: u64 = 1 << 20;
 
-const TOOLS: &str = r#"[{"name":"gltf_validate","description":"Validate a .glb/.gltf file against glTF 2.0. Returns a JSON report: issues with code, severity (0 error,1 warning,2 info,3 hint) and JSON pointer.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"strict":{"type":"boolean","description":"fail on warnings"}},"required":["path"]}}]"#;
+const TOOLS: &str = r#"[{"name":"gltf_validate","description":"Validate a .glb/.gltf file against glTF 2.0. Returns a JSON report: issues with code, severity (0 error,1 warning,2 info,3 hint) and JSON pointer.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"absolute, or relative to the server root"},"strict":{"type":"boolean","description":"fail on warnings"}},"required":["path"]}}]"#;
 
 /// Serve until stdin closes. `root` limits which files the tool may read.
 pub fn serve(root: Option<PathBuf>) -> std::io::Result<()> {
@@ -115,9 +115,18 @@ fn call(params: Option<&Value>, root: Option<&PathBuf>) -> String {
         return tool_result("Missing required argument 'path'.", true);
     };
     let strict = args.get("strict").and_then(Value::as_bool).unwrap_or(false);
-    match validate_path(path.as_ref(), root.cloned(), &Options::default()) {
-        Ok(report) => tool_result(&report.to_json(), !report.passes(strict)),
-        Err(e) => tool_result(&e, true),
+    // A relative path means "inside the root", wherever the server happens to be running.
+    let asked = std::path::Path::new(path);
+    let full = match root {
+        Some(r) if asked.is_relative() => r.join(asked),
+        _ => asked.to_path_buf(),
+    };
+    match validate_path(&full, root.cloned(), &Options::default()) {
+        Ok(mut report) => {
+            report.uri = path.to_string(); // as the client named it
+            tool_result(&report.to_json(), !report.passes(strict))
+        }
+        Err(e) => tool_result(&e.replace(&full.display().to_string(), path), true),
     }
 }
 

@@ -50,6 +50,7 @@ MCP client config:
 ```
 
 `--root` refuses to read any file outside that folder, including buffers a `.gltf` points to.
+The tool takes an absolute path or one relative to the root.
 The MCP server always has a root: without `--root` it is the folder the server was started in.
 On the command line there is no limit unless you pass `--root`, so a `.gltf` from an untrusted
 source can make nitpick open any path it names (on Windows that includes network paths).
