@@ -43,8 +43,15 @@ first version.
 The first version checked less: it had no per-vertex data checks and no extension validation.
 The tables above were measured before the December 2026 review ([REVIEW.md](REVIEW.md)). After
 its fixes (issue ordering, the resource list, Khronos's message text, 64-bit sizes) the same
-harness reads 218–237 ms on the samples, which is inside the run-to-run noise, and 20.3 ms on
-Kenney, about 10% slower. The command-line timings were not repeated.
+harness reads 218–237 ms on the samples and 18.6–19.7 ms on Kenney, both inside the run-to-run
+noise of this machine. The command-line timings were not repeated.
+
+Other stages, measured on the 500 Kenney files: walking the folder takes 1.5 ms and writing all
+500 JSON reports 1.8 ms, so validation and opening files are the whole cost. An MCP request
+costs 8 µs more than the validation it runs (about 0.1 ms more with `--root`, for resolving the
+path). In WASM (Node), copying the file in, reading the report and `JSON.parse` are about 6 ms of
+41 ms; validation itself is about 1.8× slower than native on small files (34 ms against 19 ms)
+and 1.25× on the large samples.
 The single-thread "reading the files included" times are first runs in a fresh process, as the
 first version's were. Repeat runs are faster (321 ms and 87 ms). The 12-thread times are the best
 of 5.

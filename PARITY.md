@@ -74,7 +74,7 @@ external files against the model's folder either way.
 | | nitpick 0.1 | gltf_validator 2.0.0-dev.3.10 |
 |---|---:|---:|
 | Windows binary | 757 KB | 5.5 MB |
-| WASM build | 419 KB (154 KB gzipped) | — |
+| WASM build | 419 KB (157 KB gzipped) | — |
 | Runtime dependencies | none | none (Dart AOT) |
 
 Speed: nitpick is 10–27× faster than gltf_validator when both validate the same folder. See

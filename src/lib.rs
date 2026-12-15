@@ -231,6 +231,13 @@ pub fn validate_path(path: &Path, root: Option<PathBuf>, opts: &Options) -> Resu
 mod wasm {
     use std::cell::RefCell;
 
+    // The WASM build is the finished product, like the CLI, so it brings nitpick's allocator:
+    // validating 500 small models took 42 ms with the default one and 34 ms with this.
+    // (A Rust crate that links nitpick into its own wasm32 module and sets its own global
+    // allocator will get a duplicate-allocator error from this line.)
+    #[global_allocator]
+    static ALLOC: crate::fastalloc::FastAlloc = crate::fastalloc::FastAlloc;
+
     thread_local! {
         static REPORT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     }

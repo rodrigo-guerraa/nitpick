@@ -3,7 +3,7 @@
 [![CI](https://github.com/rodrigo-guerraa/nitpick/actions/workflows/ci.yml/badge.svg)](https://github.com/rodrigo-guerraa/nitpick/actions/workflows/ci.yml)
 
 A zero-dependency, pure-Rust glTF 2.0 validator for AI agents and asset pipelines: native CLI
-(~760 KB), MCP server, and a 420 KB WASM build (155 KB gzipped).
+(~760 KB), MCP server, and a 420 KB WASM build (157 KB gzipped).
 
 ```
 $ nitpick robot.glb

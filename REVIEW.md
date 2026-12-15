@@ -29,7 +29,7 @@ All of these are fixed. State now:
 | Native vs WASM (`wasm/parity.mjs`) | identical on 127 samples, 500 Kenney, 11 repo models (9 of them with sizes above 4 GiB) |
 | Structured fuzzer, overflow checks on, after the fixes | 120,300 mutations, no panic |
 | Binary size | 757 KiB native, 419 KiB WASM (154 KiB gzipped); CI budgets are 1 MiB and 512 KiB |
-| bench, validate only, 1 thread | samples 218–237 ms (was 212; inside the noise), Kenney 20.3 ms (was 18.5; about 10% slower) |
+| bench, validate only, 1 thread | samples 218–237 ms (was 212), Kenney 18.6–19.7 ms (was 18.5); both inside the noise. An earlier reading of 20.3 ms on Kenney did not repeat |
 
 ## What is still open
 
@@ -243,6 +243,25 @@ stated as an estimate.
 `material_uvs.get(mi).cloned()` per primitive; check JOINTS/WEIGHTS straight from the buffer
 instead of expanding to `Vec<f64>`; `influences` scans every node per skinned mesh; external
 images are read whole though only the header is needed.
+
+## Measured pass over the parts outside the validator core
+
+Done after the fixes, with a small timing harness outside the repo.
+
+| Stage | Measured | Verdict |
+|---|---|---|
+| CLI: walking a 500-file folder | 1.5 ms | nothing to gain |
+| CLI: building and writing 500 JSON reports | 1.8 ms (603 KB) | nothing to gain |
+| CLI: opening 500 small files, map against plain read | 81 ms either way for open + validate | no difference; a size threshold was tried and reverted |
+| Models with an external texture | about 36 µs per model for the lookup, found or not | file system cost |
+| MCP request against the validation it runs | 110 µs against 102 µs; 205 µs with `--root` | 8 µs of protocol; `--root` costs one path resolution |
+| WASM: copy in, read report, `JSON.parse` | 1.3 + 0.9 + 3.7 ms of 41 ms for 500 files | small |
+| WASM: validation, default allocator against nitpick's | 42 ms against 34 ms (500 small files); 283 against 280 ms (samples) | **changed**: the WASM build now uses `fastalloc` |
+
+Two things I tried made no measurable difference and were reverted: reading small files
+instead of mapping them, and skipping the skin bookkeeping for files without skins. My first
+reading of the map-versus-read numbers was wrong: the gap I saw came from external texture
+lookups that one of the two timings skipped.
 
 ## Tests added
 

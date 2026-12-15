@@ -159,6 +159,10 @@ jobs:
         with:
           components: miri
       - name: Unit tests of the unsafe code under Miri
+        # Leaks are ignored on purpose: the JSON tests leak their inputs to keep the
+        # assertions short, and the allocator never returns its slabs.
+        env:
+          MIRIFLAGS: -Zmiri-ignore-leaks
         run: cargo miri test --lib -- 'json::' 'fastalloc::'
 
   hygiene:

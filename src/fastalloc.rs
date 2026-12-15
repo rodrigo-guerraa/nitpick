@@ -1,4 +1,5 @@
-//! A small-object allocator for the nitpick binaries (not imposed on library users).
+//! A small-object allocator for the nitpick binaries: the CLI and the WASM build. Native
+//! library users keep their own allocator.
 //!
 //! Validation makes millions of short-lived small allocations (JSON pointers, messages,
 //! little vectors). The Windows heap spends ~80 ns on each malloc/free pair; this spends a
