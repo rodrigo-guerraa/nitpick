@@ -134,12 +134,9 @@ jobs:
       - name: test/ext, every issue list identical
         run: python3 -I scripts/parity.py target/release/nitpick "$RUNNER_TEMP/khronos/test/ext" ext.json --require-exact
 
-  # The two jobs below are new and have not been seen green yet, so they do not fail the run.
-  # Remove `continue-on-error` once they pass.
   bits32:
     name: Tests on a 32-bit target
     runs-on: windows-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -151,7 +148,6 @@ jobs:
   miri:
     name: Miri (JSON arena, allocator)
     runs-on: ubuntu-latest
-    continue-on-error: true
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4

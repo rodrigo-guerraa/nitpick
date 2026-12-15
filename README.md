@@ -8,19 +8,29 @@ A zero-dependency, pure-Rust glTF 2.0 validator for AI agents and asset pipeline
 ```
 $ nitpick robot.glb
 robot.glb
-  ERROR ACCESSOR_INDEX_OOB          /meshes/0/primitives/0/indices  Indices accessor element at index 2 has value 5 that is greater than the maximum vertex index available (2).
-  WARN  MESH_PRIMITIVE_NO_POSITION  /meshes/1/primitives/0/attributes  No POSITION attribute found.
-  INFO  UNUSED_OBJECT               /meshes/1/primitives/0/attributes/TEXCOORD_0  This object may be unused.
+  WARN  MESH_PRIMITIVE_NO_POSITION                    /meshes/1/primitives/0/attributes  No POSITION attribute found.
+  INFO  UNUSED_OBJECT                                 /meshes/1/primitives/0/attributes/TEXCOORD_0  This object may be unused.
+  ERROR ACCESSOR_INDEX_OOB                            /meshes/0/primitives/0/indices  Indices accessor element at index 2 has value 5 that is greater than the maximum vertex index available (2).
 1 errors, 1 warnings, 1 infos, 0 hints
 ```
 
-The Khronos validator reports the same three issues, with the same pointers and severities.
+The Khronos validator reports the same three issues, with the same pointers, severities and
+messages. (`robot.glb` is in `tests/models`.)
 
 ## Why
 
 Every engine in a modern asset pipeline hands `.glb` files to the next one. Checking them today
 means Python (`pygltflib`, `trimesh`) or the Khronos validator (Dart). nitpick is a single small
 binary with no runtime, so an agent can check its own output in the loop.
+
+## Install
+
+```
+cargo install --git https://github.com/rodrigo-guerraa/nitpick
+```
+
+Or clone the repository and run `cargo build --release`; the binary is `target/release/nitpick`.
+There is nothing else to install: the crate has no dependencies.
 
 ## Use
 
@@ -59,12 +69,26 @@ and external files are the caller's job.
 
 ## What it checks
 
-GLB container, strict JSON, the glTF 2.0 schema for every core object, index references,
-buffer/accessor bounds and alignment, declared min/max against the real data, NaN/Inf, index
-ranges, attribute formats, unit-length normals and tangents, color ranges, skinning weights and
-joints, morph targets, node loops, skins and skinned nodes, animation timing and output counts,
-materials, image decoding (PNG, JPEG, WebP), cameras, and the 22 extensions Khronos validates. See [SCOPE.md](SCOPE.md) for the
-full list and what v1 leaves out.
+The same rules as the Khronos glTF-Validator, with its issue codes, JSON pointers, severities
+and messages:
+
+| Area | What is checked |
+|---|---|
+| GLB container | magic, version, declared length, chunk headers, chunk order and types, 4-byte alignment, missing or duplicate chunks |
+| JSON | strict RFC 8259, root object, depth limit |
+| Schema | required properties, types, enums, ranges, unexpected properties, index references for every core object |
+| Buffers | GLB BIN chunk, `data:` URIs, external files through a pluggable resolver, byteLength mismatches |
+| Buffer views and accessors | bounds, strides, alignment, matrix column padding, `normalized` rules, declared min/max against the real data, NaN/Inf |
+| Meshes | attribute semantics and formats, equal counts, index format, out-of-range and restart indices, mode against count, morph targets, TEXCOORD sets a material needs |
+| Vertex data | unit-length NORMAL and TANGENT, tangent sign, COLOR_0 range, inverse bind matrices, JOINTS/WEIGHTS influences, sparse indices |
+| Nodes and scenes | node loops, multiple parents, matrix against TRS, non-unit rotations, skinned meshes, non-root nodes in scenes |
+| Skins | inverse bind matrix format and count, common root, skeleton ancestry |
+| Animations | sampler input and output formats, increasing non-negative times, output counts (CUBICSPLINE included), duplicate targets, unit-length rotations |
+| Materials, textures, images, samplers, cameras | ranges, enums, alphaCutoff mode, image headers (PNG, JPEG, WebP) against mimeType |
+| Extensions | declared, used and required lists, and the 22 extensions Khronos validates: materials, lights, variants, texture transform, WebP, node visibility, hoverability and selectability, animation pointer, mesh quantization |
+
+Like Khronos, nitpick does not look inside KTX2 images (`KHR_texture_basisu`) or Draco and
+meshopt-compressed data; both tools report those extensions as `UNSUPPORTED_EXTENSION`.
 
 ## Design
 
@@ -75,9 +99,9 @@ full list and what v1 leaves out.
 - **Bad input is reported, not crashed on.** Tests feed every truncation and single-byte
   corruption of a valid model and of each image header, and a structured fuzz test (JSON
   numbers and strings swapped for boundary values, binary bytes flipped; 12,000 mutations,
-  integer overflow checks on in debug builds) runs in CI. The same mutator ran 880,000 times
-  over the Khronos suite files without a panic. Fuzzing is not proof: a code review found
-  crashes it had missed, all fixed since; see [REVIEW.md](REVIEW.md).
+  integer overflow checks on in debug builds) runs in CI, on 64-bit and 32-bit targets. The
+  same mutator ran about a million times over the Khronos suite files, natively and in WASM,
+  without a panic. The `unsafe` code (JSON arena, allocator) passes its tests under Miri.
 
 ## Status
 
@@ -93,11 +117,11 @@ against it ([PARITY.md](PARITY.md)):
 - **glTF-Sample-Assets, 127 GLB files:** same pass/fail and identical error lists on all 127.
   The 8 full reports that differ are changes between Khronos 3.10 and 3.11, explained in PARITY.md.
 - **0 crashes** on those files and on 2,687 real game assets.
-- **10–27× faster** than the Khronos validator on the same folders ([SPEED.md](SPEED.md)).
-- **Native == WASM:** identical reports from both builds on 665 models (the samples, the test
-  suites' GLB files, 500 game assets and the repo's test model). CI checks this on every push,
-  with the 127 samples, and with models whose sizes and counts exceed 4 GiB (which a 32-bit
-  build must not truncate).
+- **11–26× faster** than the Khronos validator on the same folders ([SPEED.md](SPEED.md)).
+- **Native == WASM:** identical reports from both builds on 639 models: the 127 samples, the
+  500 game assets and the 12 models in `tests/models`, ten of which carry sizes and counts
+  above 4 GiB that a 32-bit build must not truncate. CI checks the samples and the test models
+  on every push.
 
 ## Build and test
 
@@ -109,6 +133,7 @@ node wasm/parity.mjs target/release/nitpick target/wasm32-unknown-unknown/releas
 ```
 
 CI runs clippy, the tests (release and debug) and a CLI smoke test on Linux, macOS and Windows,
-then the Khronos test suites and the native == WASM check on Linux. Binary sizes have budgets: 1 MiB native, 512 KiB WASM.
+the Khronos test suites and the native == WASM check on Linux, the tests on a 32-bit target,
+and the `unsafe` code's tests under Miri. Binary sizes have budgets: 1 MiB native, 512 KiB WASM.
 
 License: MIT OR Apache-2.0.

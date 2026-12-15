@@ -77,7 +77,7 @@ external files against the model's folder either way.
 | WASM build | 419 KB (157 KB gzipped) | — |
 | Runtime dependencies | none | none (Dart AOT) |
 
-Speed: nitpick is 10–27× faster than gltf_validator when both validate the same folder. See
+Speed: nitpick is 11–26× faster than gltf_validator when both validate the same folder. See
 [SPEED.md](SPEED.md).
 
 ## Reproduce
